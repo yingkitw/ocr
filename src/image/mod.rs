@@ -20,8 +20,8 @@ pub use quality::*;
 pub use super_resolution::*;
 pub use thresholder::*;
 
-/// Map the user-facing [`BinarizationMethod`] onto the thresholder's
-/// [`ThresholdMethod`].
+/// Map the user-facing [`BinarizationMethod`](crate::core::config::BinarizationMethod)
+/// onto the thresholder's [`ThresholdMethod`].
 ///
 /// `BinarizationMethod` mirrors Tesseract's `thresholding_method` numbering
 /// (0 = legacy Otsu, 1 = Leptonica Otsu, 2 = Sauvola, 3 = Niblack), so this

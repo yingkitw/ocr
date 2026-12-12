@@ -520,7 +520,7 @@ pub fn format_alto(result: &TextResult) -> Result<String> {
 /// Generate PRImA PAGE XML output
 ///
 /// PAGE XML is a standard for representing document layout and OCR results,
-/// developed by the PRImA Research Lab.  Spec: http://www.primaresearch.org/PAGE
+/// developed by the PRImA Research Lab.  Spec: <http://www.primaresearch.org/PAGE>
 ///
 /// Structure: `PcGts` root → `Metadata` + `Page` → `TextRegion` → `TextLine` → `Word`,
 /// each with `Coords` (polygon points) and `TextEquiv` (Unicode text + confidence).
