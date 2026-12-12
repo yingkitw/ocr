@@ -372,8 +372,16 @@ fn round_trip_accented_latin_recognises_accents() {
     );
 }
 
-fn build_ocr() -> Option<ocr::webocr::TemplateOcr> {
-    ocr::webocr::TemplateOcr::new().ok()
+/// One shared library for the whole file: `TemplateOcr::new()` builds
+/// ~12k font templates (~10s), and six tests each paid it independently.
+/// `TemplateOcr` is immutable/thread-safe after construction.
+static SHARED_OCR: std::sync::OnceLock<Option<ocr::webocr::TemplateOcr>> =
+    std::sync::OnceLock::new();
+
+fn build_ocr() -> Option<&'static ocr::webocr::TemplateOcr> {
+    SHARED_OCR
+        .get_or_init(|| ocr::webocr::TemplateOcr::new().ok())
+        .as_ref()
 }
 
 fn cjk_font_data() -> Option<Vec<u8>> {

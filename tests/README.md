@@ -69,6 +69,20 @@ QR detection tests (feature `barcode`): a self-contained minimal QR v1-L encoder
 ### `property_tests.rs`
 Property-based tests (`proptest`) asserting invariants rather than examples: union-find vs. a naive oracle, 4-connected CCL vs. flood fill, Otsu threshold properties (determinism, two-valued exactness, single-valued degenerate), geometry laws (IoU symmetry/bounds, clamp, lerp, TBox invariants), and CTC greedy/beam structural properties vs. an independent oracle. Failing cases are persisted to `property_tests.proptest-regressions` — keep that file committed.
 
+### `public_fixtures.rs`
+Capability tests against real-world public fixtures committed under `test_images/public/` — inputs the synthetic `test_images/` suite does not cover:
+
+- `jed_editor.png` — X11 editor screenshot; regression test for a `dot_guided_split` inverted-box panic (`Comp::height` subtract overflow) that crashed the template engine
+- `gnome_terminal.png`, `shell_receipt.jpg`, `ragged_dick_p48.png` — terminal screenshot, receipt photo, scanned book page; assert non-empty output on the template engine (~0.64–0.84 confidence, quality varies — assertions pin "completes with text", not accuracy)
+- `unix_more_output.png` — terminal `more` screenshot of the GPL license (light-on-dark, ~6px glyphs, window frame); asserts recognizable text at >0.5 confidence and ≥10 lines. Caught the page-frame `merge_stacked` collapse and small-glyph dropouts
+- `f1040_page1.png` — IRS form render with real transparency; asserts non-empty output. Caught the alpha-channel compositing bug (`to_rgb8` read transparent pixels as black)
+- `sino_japonais.png` — CJK + mixed-script screenshot (sinograms, kana, hangul, Latin); non-empty assertion — real-world CJK currently reads as noise (clean-render CJK is covered by the round-trip suites)
+- `shanghai_notice.jpg` — Chinese public notice photo; no-crash smoke (fragmentary output today)
+- `emoji_chat.png` — emoji-verification chat screenshot; asserts the clean Latin anchors "Settings" and "Verify" survive around unrepresentable emoji
+- `peoples_daily_1949.jpg`, `nytrib1864.jpg` — public-domain CJK/English newsprint front pages (downscaled for tractability); non-empty assertions exercising complex multi-column layout on degraded print
+
+All tests use `RecognitionEngine::Template` (the default `pattern` engine returns empty on these inputs today) and share a single `Ocr` instance via `tokio::sync::OnceCell` — building the template library costs ~10s per instance, so per-test construction was pure waste. They skip gracefully without system fonts. Note the suite is still slow in debug builds (~7–8 min for all eleven — per-glyph template matching dominates; the degraded newsprint fixtures are the heaviest, which is why they are downscaled to ~550–720px).
+
 ### `webocr_round_trip.rs`
 Round-trip tests for the WebOCR template engine (`--engine template`): system-font renders → template OCR → Levenshtein accuracy gate, plus script auto-detection dispatch (Latin vs CJK). Assertions collect `line.text` (the space-aware channel) — the `chars` vector carries glyphs only and drops word gaps by design.
 

@@ -150,7 +150,7 @@ Supporting modules:
 1. **Two engines** selectable via `--engine {pattern,lstm,template}`. CRNN is the ML default; WebOCR template engine is the no-ML alternative (Latin + CJK union charsets).
 2. Training: pure-Rust CTC loss + full BPTT in `CrnnTrainer`; bundled weights are not yet fully trained (see `TODO.md`)
 3. ONNX weight *import* is implemented behind the `onnx` feature (`OnnxLoader`); an ONNX *inference* backend remains in the backlog
-4. WebOCR template engine: 57 unit tests + 9 round-trip integration tests; CJK union charset and script auto-detection are implemented
+4. WebOCR template engine: 59 unit tests + 9 round-trip integration tests; CJK union charset and script auto-detection are implemented
 
 ### Language Support (`src/lang/`)
 

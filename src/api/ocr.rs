@@ -108,7 +108,16 @@ impl Ocr {
 
         // Keep RGB so per-word text/background colors can be sampled from
         // the source pixels — preprocessing grayscales internally anyway.
-        let rgb_image = dynamic_image.to_rgb8();
+        // Images with alpha are composited onto white first: `to_rgb8`
+        // drops the alpha channel without blending, so fully transparent
+        // pixels contribute their raw RGB (almost always black) — which
+        // inverts the polarity of transparent-background renders (e.g. PDF
+        // page PNGs) and yields empty recognition.
+        let rgb_image = if dynamic_image.color().has_alpha() {
+            composite_on_white(&dynamic_image)
+        } else {
+            dynamic_image.to_rgb8()
+        };
         let raw_pixels: Vec<u8> = rgb_image.pixels().flat_map(|p| p.0).collect();
         let image = OcrImage::from_raw_pixels(
             width,
@@ -371,11 +380,16 @@ fn decode_multi_page_tiff(data: &[u8]) -> ApiResult<Option<Vec<TiffPage>>> {
                 })
                 .collect()
         } else if pixels.len() == expected * 4 {
-            // RGBA → grayscale via luminance (ignore alpha)
+            // RGBA → composite onto white, then luminance. Ignoring alpha
+            // reads transparent pixels as black — the same bug the
+            // single-image path had.
             pixels
                 .chunks_exact(4)
                 .map(|c| {
-                    (0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32) as u8
+                    let a = c[3] as f32 / 255.0;
+                    let lum =
+                        0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+                    (lum * a + 255.0 * (1.0 - a)) as u8
                 })
                 .collect()
         } else {
@@ -399,5 +413,30 @@ fn decode_multi_page_tiff(data: &[u8]) -> ApiResult<Option<Vec<TiffPage>>> {
     } else {
         Ok(Some(pages))
     }
+}
+
+/// Composite an image with an alpha channel onto a white background.
+///
+/// `DynamicImage::to_rgb8` discards alpha without blending, so fully
+/// transparent pixels keep their raw RGB — almost always black — which
+/// inverts the polarity of transparent-background renders (e.g. PDF page
+/// PNGs) and yields empty recognition.
+fn composite_on_white(img: &image::DynamicImage) -> image::RgbImage {
+    let rgba = img.to_rgba8();
+    let mut out = image::RgbImage::new(rgba.width(), rgba.height());
+    for (x, y, p) in rgba.enumerate_pixels() {
+        let a = p[3] as u32;
+        let inv = 255 - a;
+        out.put_pixel(
+            x,
+            y,
+            image::Rgb([
+                ((p[0] as u32 * a + 255 * inv) / 255) as u8,
+                ((p[1] as u32 * a + 255 * inv) / 255) as u8,
+                ((p[2] as u32 * a + 255 * inv) / 255) as u8,
+            ]),
+        );
+    }
+    out
 }
 

@@ -43,6 +43,13 @@ pub fn filter_noise(comps: &[Comp]) -> Vec<Comp> {
 ///    below 5×medH — the rule fires on rules, not on letters.
 /// 3. **Giant**: handled separately by [`filter_giant_in_row`], which scales
 ///    per row.
+/// 4. **Page-filling frame**: a hollow window border or page edge spans most
+///    of the image in BOTH dimensions while staying far larger than any
+///    glyph. Density can't catch it (a frame is mostly empty), aspect can't
+///    (~1:1), and the per-row giant filter never gets to judge it —
+///    `merge_stacked` runs first and the frame's huge height inflates the
+///    merge `upper` bound until it absorbs every component on the page
+///    (unix_more_output.png: 890 comps → 1, zero lines out).
 ///
 /// `med_h` is the median glyph height of the comps being filtered. It MUST
 /// come from the comps themselves (the median of the heights), which is
@@ -78,6 +85,9 @@ pub fn filter_non_text(comps: &[Comp], med_h: Option<usize>, cjk: bool) -> Vec<C
                 && max_side > rule_min_max_side
                 && max_side / min_side > rule_min_aspect
             {
+                return false;
+            }
+            if w > 10.0 * reference as f32 && h > 10.0 * reference as f32 {
                 return false;
             }
             true
@@ -387,7 +397,7 @@ pub fn dot_guided_split(comps: &[Comp], g: &Comp, med_h: usize) -> Option<[Comp;
             x0: cut,
             y0: if right { c.y0 } else { body_y0 },
             x1: g.x1,
-            y1: if right { g.y1 } else { c.y1 },
+            y1: if right { g.y1 } else { body_y1 },
             area: 0,
         };
         return Some([left, stem]);
@@ -1136,6 +1146,20 @@ mod tests {
         assert_eq!(out[0].x1, 4);
     }
 
+    /// A hollow page-filling frame (window border) is not text: huge in
+    /// BOTH dimensions, but too sparse for the density rule and too
+    /// squarish for the rule rule. Left in, its height inflates
+    /// `merge_stacked`'s gap budget until it absorbs the whole page.
+    #[test]
+    fn filter_non_text_drops_a_page_filling_frame() {
+        let letter = Comp { x0: 7, y0: 50, x1: 13, y1: 58, area: 12 };
+        // A 1–2px window frame: bbox ~full page, area tiny → density ≈ 0.
+        let frame = Comp { x0: 1, y0: 23, x1: 666, y1: 413, area: 3000 };
+        let out = filter_non_text(&[letter, frame], Some(8), false);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].x0, 7, "the letter survives, the frame does not");
+    }
+
     /// A row scales itself: a headline over body text keeps its glyphs,
     /// while a lone logo is still judged against the page.
     #[test]
@@ -1165,6 +1189,25 @@ mod tests {
         assert_eq!(left.x1, 26, "the cut is at the mark's near edge");
         assert_eq!(stem.x0, 26);
         assert!(stem.x1 > left.x1);
+    }
+
+    /// A mark on the LEFT of the box: the body half must keep the body
+    /// strokes' extent, not the mark's — otherwise y0 > y1 and downstream
+    /// `Comp::height()` panics on subtract overflow (seen on real
+    /// screenshots, e.g. an editor window with fused wide glyphs).
+    #[test]
+    fn dot_guided_split_left_mark_keeps_body_extent() {
+        let med_h = 20;
+        let g = Comp { x0: 0, y0: 0, x1: 30, y1: 20, area: 400 };
+        // Small mark at the top-left, body strokes below it.
+        let mark = Comp { x0: 0, y0: 0, x1: 4, y1: 3, area: 6 };
+        let s1 = Comp { x0: 2, y0: 8, x1: 10, y1: 20, area: 96 };
+        let s2 = Comp { x0: 20, y0: 8, x1: 28, y1: 20, area: 96 };
+        let comps = vec![mark, s1, s2];
+        let [left, stem] = dot_guided_split(&comps, &g, med_h).expect("a seam is found");
+        assert!(left.y1 > left.y0 && stem.y1 > stem.y0, "no inverted halves");
+        assert_eq!(stem.y0, 8);
+        assert_eq!(stem.y1, 20, "the body half spans the body strokes");
     }
 
     /// A mark over the MIDDLE of the box belongs to that character — no
