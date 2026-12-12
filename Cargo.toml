@@ -13,6 +13,10 @@ keywords = ["ocr", "tesseract", "image-to-text", "text-recognition", "pure-rust"
 categories = ["command-line-utilities", "multimedia::images", "text-processing", "science", "computer-vision"]
 exclude = [
     "examples/images/*",
+    # Training checkpoints — only referenced by examples/train_pure_rust.rs
+    # docs; shipping them would push the .crate over crates.io's 10 MiB limit.
+    "models/crnn-trained.bin",
+    "models/crnn-full-training.bin",
     "target/*",
     ".git/*",
 ]
