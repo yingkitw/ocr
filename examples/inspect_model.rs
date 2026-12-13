@@ -56,6 +56,24 @@ fn main() -> Result<()> {
                 argmax_count[best] += 1;
                 blank_mass += (logits[[ti, 0]] - sum.ln()).exp() as f64;
             }
+            // Per-frame top-3 for the first 12 frames — is non-blank mass real?
+            for ti in 0..t.min(12) {
+                let mut scored: Vec<(f32, usize)> = (0..v)
+                    .map(|j| {
+                        let l = logits[[ti, j]];
+                        // softmax prob
+                        let mut sum = 0.0f32;
+                        for jj in 0..v { sum += logits[[ti, jj]].exp(); }
+                        (l.exp() / sum, j)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                let top3: Vec<String> = scored.iter().take(3).map(|&(p, c)| {
+                    let name = if c == 0 { "<b>".into() } else { model.vocab.chars[c-1].to_string() };
+                    format!("{name}:{p:.2}")
+                }).collect();
+                println!("    t={ti:>2} {}", top3.join(" "));
+            }
             let top: Vec<(usize, usize)> = {
                 let mut c: Vec<(usize, usize)> = argmax_count.iter().copied().enumerate().collect();
                 c.sort_by_key(|&(_, n)| std::cmp::Reverse(n));

@@ -725,3 +725,40 @@ async fn test_engine_accepts_bare_model_via_model_path() {
         .expect("recognize with bare model via model_path");
     let _ = result.text; // bundled weights are not yet trained to read; assert only that the call succeeded
 }
+
+/// Multilanguage routing: `Script::detect` must classify real text from
+/// every supported script family through the public crate API, and mixed
+/// text must resolve to the majority script. Guards the Unicode-range
+/// tables that route OCR output to per-script engines/dictionaries.
+#[test]
+fn test_multilanguage_script_detection_public_api() {
+    use ocr::lang::unicode::Script;
+
+    let cases: &[(Script, &str)] = &[
+        (Script::Latin, "The quick brown fox"),
+        (Script::Latin, "Crème brûlée — façade"),
+        (Script::CJK, "中华人民共和国"),
+        (Script::CJK, "こんにちは"),
+        (Script::CJK, "한국어"),
+        (Script::Arabic, "مرحبا"),
+        (Script::Cyrillic, "Привет"),
+        (Script::Greek, "Γειά"),
+        (Script::Hebrew, "שלום"),
+        (Script::Thai, "สวัสดี"),
+        (Script::Devanagari, "नमस्ते"),
+    ];
+    for (expected, text) in cases {
+        assert_eq!(
+            Script::detect(text),
+            *expected,
+            "public API misrouted {text:?}"
+        );
+    }
+
+    // Mixed document: majority script wins; distribution exposes both.
+    assert_eq!(Script::detect("Invoice 发票 total"), Script::Latin);
+    assert_eq!(Script::detect("发票发票 ab"), Script::CJK);
+    let dist = Script::detect_distribution("Hello 世界");
+    let total: f32 = dist.iter().map(|(_, p)| p).sum();
+    assert!((total - 1.0).abs() < 1e-5);
+}

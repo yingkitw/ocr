@@ -126,4 +126,74 @@ mod tests {
         .expect("valid OcrImage");
         let _ = model.recognize_detailed(&img, None, None).expect("no panic at w=16");
     }
+
+    /// Regression (2026-12-13, MEMORY §26): the width-only pools once gave a
+    /// /16 total width stride — ~0.6 frames per character, below what CTC
+    /// needs to represent a label, so every trained model collapsed to blank.
+    /// The stride must stay ~1/4: T grows ~linearly with input width.
+    #[test]
+    fn test_crnn_time_frames_scale_with_input_width() {
+        let model = CrnnModel::new(CrnnConfig::default());
+        let t_for = |w: usize| model.forward(&ndarray::Array2::zeros((32, w))).nrows();
+        let (t64, t128, t256) = (t_for(64), t_for(128), t_for(256));
+        assert!(
+            (t64 as f32 - 16.0).abs() <= 2.0,
+            "T(64)={t64}, expected ≈16 (W/4 stride)"
+        );
+        assert!(
+            (t256 as f32 - 64.0).abs() <= 4.0,
+            "T(256)={t256}, expected ≈64 (W/4 stride)"
+        );
+        assert!(
+            t256 > t128 && t128 > t64,
+            "frame count must grow with width: {t64}, {t128}, {t256}"
+        );
+    }
+
+    /// Train/eval skew guard: `forward_with_cache` (the training path in
+    /// `backward.rs`) must produce the same logits as `forward` (inference).
+    /// Two prior accuracy bugs were exactly this class — training and
+    /// inference computing different functions.
+    #[test]
+    fn test_forward_with_cache_matches_inference_forward() {
+        let model = CrnnModel::new(CrnnConfig::default());
+        let mut input = ndarray::Array2::zeros((32, 96));
+        for y in 0..32 {
+            for x in 0..96 {
+                input[[y, x]] = ((x * 7 + y * 13) % 31) as f32 / 31.0;
+            }
+        }
+        let logits_inf = model.forward(&input);
+        let (logits_train, _cache) = model.forward_with_cache(&input);
+        assert_eq!(logits_inf.dim(), logits_train.dim());
+        let max_diff = logits_inf
+            .iter()
+            .zip(logits_train.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-3,
+            "train/infer logits diverge by {max_diff} — forward paths must match"
+        );
+    }
+
+    /// `forward` must be bitwise deterministic — the seeded RSI experiments
+    /// (`examples/rsi_train.rs`) rely on reproducible runs; rayon conv is
+    /// per-channel so ordering is stable.
+    #[test]
+    fn test_forward_is_deterministic() {
+        let model = CrnnModel::new(CrnnConfig::default());
+        let mut input = ndarray::Array2::zeros((32, 80));
+        for y in 0..32 {
+            for x in 0..80 {
+                input[[y, x]] = ((x * 3 + y * 5) % 17) as f32 / 17.0;
+            }
+        }
+        let a = model.forward(&input);
+        let b = model.forward(&input);
+        assert!(
+            a.iter().zip(b.iter()).all(|(x, y)| x == y),
+            "forward produced different logits on identical input"
+        );
+    }
 }

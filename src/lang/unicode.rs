@@ -151,4 +151,89 @@ mod tests {
         assert!(dist.iter().any(|(s, _)| *s == Script::Latin));
         assert!(dist.iter().any(|(s, _)| *s == Script::CJK));
     }
+
+    /// Every non-Latin script the router supports must be detected from
+    /// real sample text — a misrouted script silently produces garbage.
+    #[test]
+    fn test_detect_each_supported_script() {
+        let cases: &[(Script, &str)] = &[
+            (Script::Arabic, "مرحبا بالعالم"),
+            (Script::Greek, "Γειά σου Κόσμε"),
+            (Script::Hebrew, "שלום עולם"),
+            (Script::Thai, "สวัสดีชาวโลก"),
+            (Script::Devanagari, "नमस्ते दुनिया"),
+            (Script::CJK, "你好世界"),
+            (Script::CJK, "こんにちは世界"), // hiragana+kanji mix stays CJK
+            (Script::CJK, "안녕하세요"),       // hangul
+            (Script::Cyrillic, "Привет мир"),
+        ];
+        for (expected, text) in cases {
+            assert_eq!(
+                Script::detect(text),
+                *expected,
+                "detect({text:?}) routed to wrong script"
+            );
+        }
+    }
+
+    /// Accented European Latin must stay Latin — the #1 real-world
+    /// misclassification risk for a Unicode-range classifier.
+    #[test]
+    fn test_detect_accented_latin_stays_latin() {
+        for text in [
+            "Crème brûlée",
+            "Zürich straße",
+            "Łódź — zażółć gęślą jaźń",
+            "Ærøskøbing",
+            "naïve café",
+        ] {
+            assert_eq!(Script::detect(text), Script::Latin, "{text:?}");
+        }
+    }
+
+    /// Mixed-script text routes to the majority script; distribution must
+    /// report both shares and sum to ~1.0.
+    #[test]
+    fn test_mixed_script_majority_and_distribution() {
+        // 3 Latin letters vs 2 CJK chars → Latin wins.
+        assert_eq!(Script::detect("abc世界"), Script::Latin);
+        // 2 Latin letters vs 4 CJK chars → CJK wins.
+        assert_eq!(Script::detect("ab世界世界"), Script::CJK);
+
+        let dist = Script::detect_distribution("Hello 世界");
+        let total: f32 = dist.iter().map(|(_, p)| p).sum();
+        assert!((total - 1.0).abs() < 1e-5, "shares must sum to 1, got {total}");
+        assert!(dist[0].1 >= dist[1].1, "distribution must be sorted desc");
+    }
+
+    /// Edge cases: empty text, digits/punctuation-only, emoji, CJK ext-B.
+    #[test]
+    fn test_detect_edge_cases() {
+        assert_eq!(Script::detect(""), Script::Latin); // documented default
+        assert_eq!(Script::detect("123 !?.,"), Script::Latin); // common → Latin
+        assert_eq!(Script::classify_char('😀'), Script::Other);
+        // CJK Extension B (SIP) must classify as CJK, not Other.
+        assert_eq!(Script::classify_char('\u{20000}'), Script::CJK);
+        // Fullwidth digit is outside every letter range → Other.
+        assert_eq!(Script::classify_char('\u{FF11}'), Script::Other);
+    }
+
+    /// `recommended_config` must return a non-empty engine tag for every
+    /// script — the router consumes this string downstream.
+    #[test]
+    fn test_recommended_config_covers_all_scripts() {
+        for script in [
+            Script::Latin,
+            Script::CJK,
+            Script::Arabic,
+            Script::Cyrillic,
+            Script::Greek,
+            Script::Hebrew,
+            Script::Thai,
+            Script::Devanagari,
+            Script::Other,
+        ] {
+            assert!(!script.recommended_config().is_empty());
+        }
+    }
 }

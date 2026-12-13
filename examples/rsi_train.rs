@@ -19,7 +19,9 @@
 //!   cargo run --release --example rsi_train -- --arm adaptive --rounds 30
 //!   cargo run --release --example rsi_train -- --arm uniform --rounds 30
 //!
-//! Everything is seeded (`--seed`): same flags → bit-identical run.
+//! `--seed` fixes every data draw (texts, cells, distortions) but NOT the
+//! model init — `CrnnModel::new` uses `rand::random`, so runs are
+//! distribution-identical, not bit-identical.
 
 use ocr::recognition::crnn::CrnnConfig;
 use ocr::recognition::model_format;
@@ -49,6 +51,9 @@ fn run() -> Result<()> {
         args.arm, args.mode, args.rounds, args.batch_size, args.candidates,
         args.max_text_len, args.seed, args.exploit_frac, args.hard_frac,
     );
+    if let Some(cells) = &args.cells {
+        println!("cells restricted to {cells:?} (probe still covers all cells)");
+    }
 
     let base_model = match &args.init_from {
         Some(path) => {
@@ -181,7 +186,16 @@ fn sample_error(pred: &str, gt: &str) -> f32 {
     levenshtein_distance(pred, gt) as f32 / denom as f32
 }
 
-/// Uniform arm: `batch_size` samples, cells uniform over the whole space.
+/// Pick a training cell: uniform over `--cells` when restricted, else over
+/// the whole sampling space.
+fn draw_cell(args: &Args, rng: &mut StdRng) -> usize {
+    match &args.cells {
+        Some(cells) => cells[rng.gen_range(0..cells.len())],
+        None => rng.gen_range(0..num_cells()),
+    }
+}
+
+/// Uniform arm: `batch_size` samples, cells uniform over the allowed set.
 fn uniform_batch(
     rng: &mut StdRng,
     generators: &[TextLineGenerator],
@@ -189,7 +203,7 @@ fn uniform_batch(
 ) -> Vec<SyntheticSample> {
     (0..args.batch_size)
         .map(|_| {
-            let cell = rng.gen_range(0..num_cells());
+            let cell = draw_cell(args, rng);
             let text = random_text(rng, args.max_text_len);
             make_sample(generators, rng, cell, &text)
         })
@@ -214,7 +228,20 @@ fn adaptive_batch(
     let mut cell_err_n = vec![0usize; num_cells()];
 
     for _ in 0..n_candidates {
-        let cell = sampler.propose();
+        // Resample proposals outside `--cells` (bounded; falls back to a
+        // uniform allowed draw so restricted spaces can't stall).
+        let mut cell = sampler.propose();
+        if let Some(allowed) = &args.cells {
+            for _ in 0..20 {
+                if allowed.contains(&cell) {
+                    break;
+                }
+                cell = sampler.propose();
+            }
+            if !allowed.contains(&cell) {
+                cell = allowed[rng.gen_range(0..allowed.len())];
+            }
+        }
         let text = random_text(rng, args.max_text_len);
         let sample = make_sample(generators, rng, cell, &text);
         let pred = trainer.model.recognize_from_sample(&sample);
@@ -295,6 +322,7 @@ struct Args {
     learning_rate: f32,
     output: Option<String>,
     init_from: Option<String>,
+    cells: Option<Vec<usize>>,
 }
 
 impl Args {
@@ -314,6 +342,7 @@ impl Args {
             learning_rate: 0.001,
             output: None,
             init_from: None,
+            cells: None,
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -334,6 +363,15 @@ impl Args {
                 }
                 "--output" | "-o" => a.output = Some(iter.next().unwrap()),
                 "--init-from" => a.init_from = Some(iter.next().unwrap()),
+                "--cells" => {
+                    a.cells = Some(
+                        iter.next()
+                            .unwrap()
+                            .split(',')
+                            .map(|s| s.trim().parse().unwrap())
+                            .collect(),
+                    )
+                }
                 "--help" | "-h" => {
                     println!("{}", USAGE);
                     std::process::exit(0);
@@ -370,4 +408,7 @@ Options:
   --lr <F>                Adam learning rate              [default: 0.001]
   -o, --output <PATH>     save best-probe model here
   --init-from <PATH>      warm-start weights (OCR1 model)
+  --cells <LIST>          comma-separated cell indices to train on
+                          (e.g. '0,1,2' = clean distortion only);
+                          probe still covers all cells         [default: all]
 ";
