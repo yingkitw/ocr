@@ -335,7 +335,9 @@ impl CnnFeatureExtractor {
         );
         x = maxpool2d(&x, 2);
 
-        // Block 3: Conv(128->256, 3x3) + ReLU + MaxPool(1,2) -> H/4 x W/8
+        // Block 3: Conv(128->256, 3x3) + ReLU + MaxPool(1,1) -> H/4 x W/4
+        // (width pool disabled: /16 total stride gave ~0.6 frames/char, below
+        // the ~1 frame/char CTC needs — len-20 labels could not be represented)
         x = self.conv_block(
             &x,
             &self.conv3_weights,
@@ -343,9 +345,9 @@ impl CnnFeatureExtractor {
             &self.bn_scales[2],
             &self.bn_shifts[2],
         );
-        x = maxpool2d_width_only(&x, 2);
+        x = maxpool2d_width_only(&x, 1);
 
-        // Block 4: Conv(256->256, 3x3) + ReLU + MaxPool(1,2) -> H/4 x W/16
+        // Block 4: Conv(256->256, 3x3) + ReLU + MaxPool(1,1) -> H/4 x W/4
         x = self.conv_block(
             &x,
             &self.conv4_weights,
@@ -353,9 +355,9 @@ impl CnnFeatureExtractor {
             &self.bn_scales[3],
             &self.bn_shifts[3],
         );
-        x = maxpool2d_width_only(&x, 2);
+        x = maxpool2d_width_only(&x, 1);
 
-        // Block 5: Conv(256->512, 2x2) + ReLU -> H/4-1 x W/16
+        // Block 5: Conv(256->512, 2x2) + ReLU -> H/4-1 x W/4
         x = self.conv_block(
             &x,
             &self.conv5_weights,
@@ -909,10 +911,10 @@ impl CrnnModel {
         let gray = image.data.to_luma8();
         let (w, h) = (gray.width() as usize, gray.height() as usize);
 
-        // The CNN halves the width four times (two 2x2 pools, two width-only
-        // pools), so a crop narrower than 16 px collapses to a zero-width
-        // feature map and would underflow in `conv_block`. Such degenerate
-        // crops carry no readable text — return an empty result instead.
+        // The CNN quarters the width (two 2x2 pools; the width-only pools
+        // are disabled), so a crop narrower than 16 px leaves too few
+        // frames to be meaningful. Such degenerate crops carry no readable
+        // text — return an empty result instead.
         if w < 16 {
             return Ok(CrnnRecognition {
                 text: String::new(),

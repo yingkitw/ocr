@@ -99,8 +99,7 @@ mod tests {
     #[test]
     fn test_recognize_detailed_narrow_crop_returns_empty() {
         // Regression: crops narrower than 16 px used to underflow in
-        // `conv_block` (the CNN halves the width 4 times, so w < 16
-        // collapses to a zero-width feature map). They must yield an
+        // `conv_block`. They must yield an
         // empty result instead of panicking.
         let model = CrnnModel::new(CrnnConfig::default());
         for w in [0u32, 1, 8, 15] {

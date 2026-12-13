@@ -81,14 +81,15 @@ impl CrnnModel {
         let (pool2_out, conv2_argmax) = maxpool2d_with_argmax(&conv2_post, 2);
         x = pool2_out.clone();
 
-        // Block 3: conv + BN + ReLU + maxpool width-only 1x2
+        // Block 3: conv + BN + ReLU + maxpool width-only 1x1 (stride /4 total —
+        // must mirror CrnnModel::forward, which disabled the width pools)
         let conv3_pre = self.cnn.run_conv_only_with_bias(&x, 2);
         let conv3_post = apply_bn_relu(
             &conv3_pre,
             &self.cnn.bn_scales[2],
             &self.cnn.bn_shifts[2],
         );
-        let (pool3_out, conv3_argmax) = maxpool_width_with_argmax(&conv3_post, 2);
+        let (pool3_out, conv3_argmax) = maxpool_width_with_argmax(&conv3_post, 1);
         x = pool3_out.clone();
 
         // Block 4
@@ -98,7 +99,7 @@ impl CrnnModel {
             &self.cnn.bn_scales[3],
             &self.cnn.bn_shifts[3],
         );
-        let (pool4_out, conv4_argmax) = maxpool_width_with_argmax(&conv4_post, 2);
+        let (pool4_out, conv4_argmax) = maxpool_width_with_argmax(&conv4_post, 1);
         x = pool4_out.clone();
 
         // Block 5: conv + BN + ReLU (no pool)
@@ -1381,7 +1382,6 @@ mod tests {
         });
         let loss_of = |m: &CrnnModel| {
             let (logits, _) = m.forward_with_cache(&arr);
-            let t = logits.nrows();
             let ncls = logits.ncols();
             let gt: Vec<usize> = "ab".chars().map(|c| m.vocab.char_to_idx[&c]).collect();
             let flat: Vec<f32> = logits.iter().copied().collect();
@@ -1588,10 +1588,11 @@ mod tests {
         assert_eq!(cache.conv1_pre.dim(), (16, 32, 128));
         assert_eq!(cache.pool1_out.dim(), (16, 16, 64));
         assert_eq!(cache.pool2_out.dim(), (32, 8, 32));
-        assert_eq!(cache.pool3_out.dim(), (64, 8, 16));
-        assert_eq!(cache.pool4_out.dim(), (64, 8, 8));
+        // Width-only pools are 1x1 (disabled): width stays 32 after block 2.
+        assert_eq!(cache.pool3_out.dim(), (64, 8, 32));
+        assert_eq!(cache.pool4_out.dim(), (64, 8, 32));
         // conv5 is 3x3 with pad=1, so output preserves size
-        assert_eq!(cache.conv5_post.dim(), (128, 8, 8));
+        assert_eq!(cache.conv5_post.dim(), (128, 8, 32));
         assert_eq!(cache.lstm1_out.shape()[1], 2 * 64);
         assert_eq!(cache.lstm2_out.shape()[1], 2 * 64);
     }

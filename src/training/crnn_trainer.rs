@@ -342,9 +342,13 @@ impl CrnnTrainer {
                     arr[[y, x]] = gray.get_pixel(x as u32, y as u32).0[0] as f32 / 255.0;
                 }
             }
+            // Height-only resize — must match inference (`recognize_detailed`
+            // and `recognize_from_sample`), which keeps native width. The old
+            // fixed 256×32 squeeze trained the model on horizontally compressed
+            // strokes that inference never produces.
             let target_h = self.model.config.input_height;
-            if h != target_h || w != INPUT_WIDTH {
-                arr = resize_to(&arr, INPUT_WIDTH, INPUT_HEIGHT);
+            if h != target_h {
+                arr = CrnnModel::resize_array2_height(&arr, target_h);
             }
 
             // Forward with cache
@@ -858,28 +862,6 @@ impl FullAdamState {
     }
 }
 
-const INPUT_WIDTH: usize = 256;
-const INPUT_HEIGHT: usize = 32;
-
-fn resize_to(arr: &ndarray::Array2<f32>, w: usize, h: usize) -> ndarray::Array2<f32> {
-    use image::GrayImage;
-    let (cur_h, cur_w) = arr.dim();
-    let mut img = GrayImage::new(cur_w as u32, cur_h as u32);
-    for y in 0..cur_h {
-        for x in 0..cur_w {
-            img.put_pixel(x as u32, y as u32, image::Luma([(arr[[y, x]] * 255.0) as u8]));
-        }
-    }
-    let resized = image::imageops::resize(&img, w as u32, h as u32, image::imageops::FilterType::Lanczos3);
-    let mut out = ndarray::Array2::zeros((h, w));
-    for y in 0..h {
-        for x in 0..w {
-            out[[y, x]] = resized.get_pixel(x as u32, y as u32).0[0] as f32 / 255.0;
-        }
-    }
-    out
-}
-
 fn accumulate_grads(acc: &mut FullParamGrads, g: &FullParamGrads) {
     acc.conv1_w += &g.conv1_w;
     acc.conv1_b += &g.conv1_b;
@@ -1106,13 +1088,6 @@ mod tests {
         let _ = std::fs::remove_file(temp_path);
     }
 
-    /// Regression test: `train_batch_full` must actually update model parameters
-    /// using the computed gradients. Before the fix, `apply_full_adam` ignored
-    /// the gradient argument `g` and used parameter values as gradients — the
-    /// parameters still changed but not in the gradient direction. This test
-    /// verifies that FC weights change after a training step and that loss
-    /// decreases over multiple steps on the same batch.
-    #[test]
     /// Regression: labels longer than the sample's frame count (T < 2L+1)
     /// force the CTC padding path — the padded-frame gradients must fold into
     /// the last real frame and `backward_full` must not overrun the cache.
@@ -1123,14 +1098,9 @@ mod tests {
         let model = CrnnModel::new(config);
         let mut trainer = CrnnTrainer::new(model);
 
-        // A 20-char label: the generator renders it wider than the trainer's
-        // INPUT_WIDTH cap... ensure the padded path fires by using a narrow
-        // sample: resize keeps width, so craft a sample that resizes to few
-        // frames relative to the label. The generator's line for 20 chars at
-        // the default font is wider than 256px, so the trainer's
-        // resize_to(256, 32) yields T=64 — enough frames (2L+1=41 <= 64).
-        // To force T < 2L+1 we use a SHORT sample with a LONG label: feed a
-        // 4-char image with a 20-char target through the training path.
+        // A 20-char label on a 4-char image: height-only resize keeps the
+        // narrow width, so T stays small and T < 2L+1 = 41 forces the CTC
+        // padding path (regression coverage for the padded-gradient fold).
         let generator = TextLineGenerator::default();
         let mut sample = generator.generate("hell");
         sample.ground_truth =
@@ -1143,6 +1113,13 @@ mod tests {
         assert!(loss > 0.0);
     }
 
+    /// Regression test: `train_batch_full` must actually update model parameters
+    /// using the computed gradients. Before the fix, `apply_full_adam` ignored
+    /// the gradient argument `g` and used parameter values as gradients — the
+    /// parameters still changed but not in the gradient direction. This test
+    /// verifies that FC weights change after a training step and that loss
+    /// decreases over multiple steps on the same batch.
+    #[test]
     fn test_train_batch_full_updates_params() {
         let config = CrnnConfig::default();
         let model = CrnnModel::new(config);

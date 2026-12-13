@@ -84,6 +84,16 @@ impl DistortionConfig {
 /// Apply a configured set of distortions to an image
 pub fn apply_distortions(image: &DynamicImage, config: &DistortionConfig) -> DynamicImage {
     let mut rng = rand::thread_rng();
+    apply_distortions_with_rng(image, config, &mut rng)
+}
+
+/// Seeded variant of [`apply_distortions`]: identical pipeline, but every
+/// draw flows through the caller's RNG so experiments are reproducible.
+pub fn apply_distortions_with_rng(
+    image: &DynamicImage,
+    config: &DistortionConfig,
+    rng: &mut impl Rng,
+) -> DynamicImage {
     let mut result = image.clone();
 
     // Rotation
@@ -102,7 +112,7 @@ pub fn apply_distortions(image: &DynamicImage, config: &DistortionConfig) -> Dyn
 
     // Salt & pepper noise
     if rng.r#gen::<f32>() < config.apply_probability {
-        result = add_noise(&result, config.noise_probability);
+        result = add_noise(&result, config.noise_probability, rng);
     }
 
     // Contrast adjustment
@@ -153,8 +163,7 @@ fn blur_image(image: &DynamicImage, sigma: f32) -> DynamicImage {
 }
 
 /// Add salt & pepper noise
-fn add_noise(image: &DynamicImage, probability: f32) -> DynamicImage {
-    let mut rng = rand::thread_rng();
+fn add_noise(image: &DynamicImage, probability: f32, rng: &mut impl Rng) -> DynamicImage {
     let mut img = image.to_luma8();
 
     for pixel in img.pixels_mut() {
@@ -283,7 +292,8 @@ mod tests {
     #[test]
     fn test_noise_changes_pixels() {
         let img = GrayImage::from_pixel(10, 10, Luma([128]));
-        let noisy = add_noise(&DynamicImage::ImageLuma8(img), 0.5);
+        let mut rng = rand::thread_rng();
+        let noisy = add_noise(&DynamicImage::ImageLuma8(img), 0.5, &mut rng);
         // With 50% noise, almost certainly some pixels changed
         let changed = noisy.to_luma8().pixels().any(|p| p.0[0] != 128);
         assert!(changed);
