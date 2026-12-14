@@ -46,6 +46,18 @@ pub struct CrnnConfig {
 }
 
 impl CrnnConfig {
+    /// Small variant for CPU-constrained training experiments: half the
+    /// conv channels and half the LSTM width vs `default()` (~4× less
+    /// conv compute, ~4× smaller recurrent/FC layers). Same vocab,
+    /// input geometry, and serialization — checkpoints are self-describing.
+    pub fn tiny() -> Self {
+        Self {
+            hidden_size: 32,
+            cnn_channels: vec![8, 16, 32, 32, 64],
+            ..Self::default()
+        }
+    }
+
     /// Create a config sized appropriately for a script's vocabulary
     pub fn for_script(script: crate::lang::unicode::Script) -> Self {
         let vocab = Vocabulary::for_script(script);

@@ -23,7 +23,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut steps = 300usize;
     let mut lr = 0.005f32;
-    let mut text = "ab".to_string();
+    let mut texts: Vec<String> = Vec::new();
     let mut font_size = 28.0f32;
     let mut img_h = 64u32;
     let mut iter = std::env::args().skip(1);
@@ -31,7 +31,7 @@ fn run() -> Result<()> {
         match arg.as_str() {
             "--steps" => steps = iter.next().unwrap().parse().unwrap(),
             "--lr" => lr = iter.next().unwrap().parse().unwrap(),
-            "--text" => text = iter.next().unwrap(),
+            "--text" => texts.push(iter.next().unwrap()),
             "--font" => font_size = iter.next().unwrap().parse().unwrap(),
             "--height" => img_h = iter.next().unwrap().parse().unwrap(),
             "--help" | "-h" => {
@@ -42,13 +42,13 @@ fn run() -> Result<()> {
         }
     }
 
-    // Two fixed samples, mid-size band — short labels keep T small so each
-    // step is fast even in longer runs.
+    if texts.is_empty() {
+        texts = vec!["ab".to_string(), "ab".to_string()];
+    }
+    // Fixed samples, mid-size band — short labels keep T small so each
+    // step is fast even in longer runs. Repeat --text for a diverse set.
     let r#gen = TextLineGenerator::with_size(font_size, img_h);
-    let samples = vec![
-        r#gen.generate(&text),
-        r#gen.generate(&text),
-    ];
+    let samples: Vec<_> = texts.iter().map(|t| r#gen.generate(t)).collect();
     for s in &samples {
         println!("gt: {:?}  ({}x{})", s.ground_truth, s.image.width(), s.image.height());
     }

@@ -576,16 +576,33 @@ pub fn detect_blocks(segments: &[Vec<Comp>], med_h: usize, row_pitch: usize) -> 
     }
 
     // Segments within a block emit row-by-row, left-to-right inside a row.
+    // Rows are clustered by vertical overlap first: a pairwise "x-order if
+    // same row else y-order" comparator is non-transitive (A~B by x, B~C by
+    // y, A≁C) and panics under Rust's sort total-order check.
     for (idxs, _) in &mut blocks {
-        idxs.sort_by(|&i, &j| {
-            let (a, c) = (boxes[i], boxes[j]);
-            let y_overlap = a.y1.min(c.y1) as i64 - a.y0.max(c.y0) as i64;
-            if y_overlap >= (5 * a.height().min(c.height()) / 10) as i64 {
-                a.x0.cmp(&c.x0)
-            } else {
-                a.y0.cmp(&c.y0)
+        let mut by_y: Vec<usize> = idxs.clone();
+        by_y.sort_by_key(|&i| (boxes[i].y0, boxes[i].x0));
+        // (y0, y1, member segment indices), in top-to-bottom row order.
+        let mut rows: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        'seg: for &i in &by_y {
+            let b = boxes[i];
+            if let Some(row) = rows.last_mut() {
+                let y_overlap = b.y1.min(row.1) as i64 - b.y0.max(row.0) as i64;
+                if y_overlap >= (5 * b.height().min(row.1 - row.0) / 10) as i64 {
+                    row.0 = row.0.min(b.y0);
+                    row.1 = row.1.max(b.y1);
+                    row.2.push(i);
+                    continue 'seg;
+                }
             }
-        });
+            rows.push((b.y0, b.y1, vec![i]));
+        }
+        idxs.clear();
+        for (_, _, members) in &rows {
+            let mut members = members.clone();
+            members.sort_by_key(|&i| boxes[i].x0);
+            idxs.extend(members);
+        }
     }
 
     // Reading order: union blocks into column groups by x-range overlap (the

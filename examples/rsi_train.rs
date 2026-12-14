@@ -55,10 +55,17 @@ fn run() -> Result<()> {
         println!("cells restricted to {cells:?} (probe still covers all cells)");
     }
 
+    if args.tiny && args.init_from.is_some() {
+        panic!("--tiny cannot be combined with --init-from (different shapes)");
+    }
     let base_model = match &args.init_from {
         Some(path) => {
             println!("init-from: {path}");
             ocr::recognition::loader::load_from_path(std::path::Path::new(path))?
+        }
+        None if args.tiny => {
+            println!("model: tiny (cnn={:?} hidden={})", CrnnConfig::tiny().cnn_channels, CrnnConfig::tiny().hidden_size);
+            ocr::recognition::crnn::CrnnModel::new(CrnnConfig::tiny())
         }
         None => ocr::recognition::crnn::CrnnModel::new(CrnnConfig::default()),
     };
@@ -323,6 +330,7 @@ struct Args {
     output: Option<String>,
     init_from: Option<String>,
     cells: Option<Vec<usize>>,
+    tiny: bool,
 }
 
 impl Args {
@@ -343,6 +351,7 @@ impl Args {
             output: None,
             init_from: None,
             cells: None,
+            tiny: false,
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -363,6 +372,7 @@ impl Args {
                 }
                 "--output" | "-o" => a.output = Some(iter.next().unwrap()),
                 "--init-from" => a.init_from = Some(iter.next().unwrap()),
+                "--tiny" => a.tiny = true,
                 "--cells" => {
                     a.cells = Some(
                         iter.next()
@@ -408,6 +418,9 @@ Options:
   --lr <F>                Adam learning rate              [default: 0.001]
   -o, --output <PATH>     save best-probe model here
   --init-from <PATH>      warm-start weights (OCR1 model)
+  --tiny                  train CrnnConfig::tiny() (half channels/hidden)
+                          instead of the default model; incompatible
+                          with --init-from
   --cells <LIST>          comma-separated cell indices to train on
                           (e.g. '0,1,2' = clean distortion only);
                           probe still covers all cells         [default: all]

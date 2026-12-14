@@ -196,4 +196,19 @@ mod tests {
             "forward produced different logits on identical input"
         );
     }
+
+    /// `CrnnConfig::tiny()` must build a working model with smaller dims —
+    /// it's the CPU-training experiment preset (`rsi_train --tiny`).
+    #[test]
+    fn test_tiny_config_builds_and_forwards() {
+        let config = CrnnConfig::tiny();
+        assert_eq!(config.hidden_size, 32);
+        assert_eq!(config.cnn_channels, vec![8, 16, 32, 32, 64]);
+        let model = CrnnModel::new(config);
+        let input = ndarray::Array2::from_elem((32, 64), 0.5f32);
+        let logits = model.forward(&input);
+        let (t, v) = logits.dim();
+        assert_eq!(v, 96, "tiny model must keep the ASCII vocab + blank");
+        assert!(t > 0 && logits.iter().all(|x| x.is_finite()));
+    }
 }
