@@ -48,8 +48,8 @@ fn main() {
 fn run() -> Result<()> {
     let args = Args::parse();
     println!(
-        "pseudo_train: images={:?} rounds={} batch={} real_frac={:.2} lr={} seed={}",
-        args.images, args.rounds, args.batch_size, args.real_frac, args.learning_rate, args.seed,
+        "pseudo_train: images={:?} rounds={} batch={} real_frac={:.2} lr={} seed={} labels={} placement={}",
+        args.images, args.rounds, args.batch_size, args.real_frac, args.learning_rate, args.seed, args.labels, args.placement,
     );
 
     // ---- Harvest pseudo-labeled line crops -------------------------------
@@ -190,6 +190,14 @@ fn run() -> Result<()> {
         }
     }
 
+    // Adaptive placement (mixture arm): per-crop EMA of the model's error
+    // vs the teacher label, sampled proportionally. The 0.05 floor prevents
+    // the hard-cell starvation failure mode documented in the thesis (N2).
+    // Error is always measured against the teacher label in BOTH label
+    // modes, so placement sees the same signal regardless of --labels.
+    let adaptive = args.placement == "adaptive";
+    let mut weights = vec![1.0f64; train_pool.len()];
+
     let mut rng = StdRng::seed_from_u64(args.seed);
     let mut best_cer = f32::INFINITY;
     let started = Instant::now();
@@ -208,9 +216,41 @@ fn run() -> Result<()> {
     for round in 1..=args.rounds {
         let real_n = ((args.batch_size as f32) * args.real_frac).round() as usize;
         let mut batch: Vec<SyntheticSample> = Vec::with_capacity(args.batch_size);
+        let cdf: Vec<f64> = if adaptive {
+            let mut c = 0.0;
+            weights.iter().map(|w| { c += w; c }).collect()
+        } else {
+            Vec::new()
+        };
         for _ in 0..real_n {
-            let i = rng.gen_range(0..train_pool.len());
-            batch.push(train_pool[i].clone());
+            let i = if adaptive {
+                let x = rng.gen_range(0.0..1.0) * cdf[cdf.len() - 1];
+                cdf.partition_point(|&c| c < x).min(train_pool.len() - 1)
+            } else {
+                rng.gen_range(0..train_pool.len())
+            };
+            let crop = &train_pool[i];
+            // Forward pass is needed for self-labels AND for the adaptive
+            // placement error signal; skipped only for uniform+oracle.
+            let pred = if args.labels == "self" || adaptive {
+                Some(trainer.model.recognize_from_sample(crop))
+            } else {
+                None
+            };
+            if adaptive {
+                let p = pred.as_deref().unwrap_or("");
+                let gt_len = crop.ground_truth.chars().count().max(1) as f64;
+                let err = levenshtein_distance(&crop.ground_truth, p) as f64 / gt_len;
+                weights[i] = (0.9 * weights[i] + 0.1 * err).max(0.05);
+            }
+            batch.push(SyntheticSample {
+                image: crop.image.clone(),
+                ground_truth: if args.labels == "self" {
+                    pred.unwrap()
+                } else {
+                    crop.ground_truth.clone()
+                },
+            });
         }
         while batch.len() < args.batch_size {
             let band = rng.gen_range(0..generators.len());
@@ -373,6 +413,8 @@ struct Args {
     rounds: usize,
     batch_size: usize,
     real_frac: f32,
+    labels: String,
+    placement: String,
     min_len: usize,
     max_len: usize,
     min_score: f32,
@@ -395,6 +437,8 @@ impl Args {
             rounds: 50,
             batch_size: 8,
             real_frac: 0.5,
+            labels: "oracle".to_string(),
+            placement: "uniform".to_string(),
             min_len: 2,
             max_len: 40,
             min_score: 0.5,
@@ -416,6 +460,8 @@ impl Args {
                 "--rounds" => a.rounds = iter.next().unwrap().parse().unwrap(),
                 "--batch-size" => a.batch_size = iter.next().unwrap().parse().unwrap(),
                 "--real-frac" => a.real_frac = iter.next().unwrap().parse().unwrap(),
+                "--labels" => a.labels = iter.next().unwrap(),
+                "--placement" => a.placement = iter.next().unwrap(),
                 "--min-len" => a.min_len = iter.next().unwrap().parse().unwrap(),
                 "--max-len" => a.max_len = iter.next().unwrap().parse().unwrap(),
                 "--min-score" => a.min_score = iter.next().unwrap().parse().unwrap(),
@@ -457,6 +503,10 @@ Options:
   --init-from <PATH>     warm-start weights (OCR1 model)
   --rounds <N>           training rounds                  [default: 50]
   --batch-size <N>       samples per round                [default: 8]
+  --labels <MODE>          oracle|self (self = model pseudo-labels) [default: oracle]
+  --placement <MODE>       uniform|adaptive (adaptive = error-weighted real
+                           crop sampling, floored at 0.05 to prevent starvation)
+                                                        [default: uniform]
   --real-frac <F>        fraction of each batch drawn from the real pool
                                                         [default: 0.5]
   --min-len <N>          minimum label length (chars)     [default: 2]
