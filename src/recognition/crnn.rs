@@ -105,6 +105,14 @@ impl Default for CrnnConfig {
     }
 }
 
+/// Most-frequent CJK ideographs shared by `for_script(CJK)` and `cjk()`.
+const CJK_HANZI: &str =
+    "的一是了我不人在他有这个上大来们中为到说国和也出时年\
+     会作对开发好用能就工过地行学小多天然于心面看当\
+     只些想还去法以都可那得无如全定又路它现\
+     最下家长力里前已但公者从前很动\
+     日事明其分什高次回被手活";
+
 /// Character vocabulary for the model
 #[derive(Debug, Clone)]
 pub struct Vocabulary {
@@ -133,15 +141,8 @@ impl Vocabulary {
         let chars: Vec<char> = match script {
             Script::Latin => (' '..='~').collect(),
             Script::CJK => {
-                // Most frequent 300 CJK ideographs + Hiragana + Katakana + Hangul jamo
-                let mut set: Vec<char> = (
-                    "的一是了我不人在他有这个上大来们中为到说国和也出时年"
-                    .to_string()
-                    + "会作对开发好用能就工过地行学小多天然于心面看当"
-                    + "只些想还去法以都可那得无如全定又路它现"
-                    + "最下家长力里前已但公者从前很动"
-                    + "日事明其分什高次回被手活"
-                ).chars().collect();
+                // Most frequent CJK ideographs + Hiragana + Katakana
+                let mut set: Vec<char> = CJK_HANZI.chars().collect();
                 // Hiragana and Katakana
                 set.extend((0x3040..=0x309F).filter_map(std::char::from_u32));
                 set.extend((0x30A0..=0x30FF).filter_map(std::char::from_u32));
@@ -178,6 +179,38 @@ impl Vocabulary {
             }
             Script::Other => (' '..='~').collect(),
         };
+        let mut char_to_idx = std::collections::HashMap::new();
+        for (i, &ch) in chars.iter().enumerate() {
+            char_to_idx.insert(ch, i + 1);
+        }
+        Self {
+            chars,
+            char_to_idx,
+            blank_idx: 0,
+        }
+    }
+
+    /// CJK training vocabulary: printable ASCII + frequent Han ideographs +
+    /// Hiragana + Katakana + common CJK punctuation. ASCII is included so
+    /// mixed-script lines (digits, Latin runs inside Chinese text) keep
+    /// their labels instead of collapsing to blank under CTC.
+    ///
+    /// Kana ranges are restricted to the assigned letter blocks
+    /// (0x3041–0x3096, 0x30A1–0x30FA) plus the prolonged-sound/middle-dot
+    /// marks, avoiding unassigned codepoints that fonts render as tofu.
+    pub fn cjk() -> Self {
+        let mut chars: Vec<char> = (' '..='~').collect();
+        chars.extend(CJK_HANZI.chars());
+        chars.extend((0x3041..=0x3096).filter_map(std::char::from_u32));
+        chars.extend((0x30A1..=0x30FA).filter_map(std::char::from_u32));
+        chars.extend(
+            ['ー', '・', '、', '。', '，', '！', '？', '；', '：', '「', '」', '『', '』', '（',
+             '）', '《', '》', '〈', '〉', '…', '—', '～']
+            .iter()
+            .copied(),
+        );
+        let mut seen = std::collections::HashSet::new();
+        chars.retain(|c| seen.insert(*c));
         let mut char_to_idx = std::collections::HashMap::new();
         for (i, &ch) in chars.iter().enumerate() {
             char_to_idx.insert(ch, i + 1);
@@ -800,7 +833,12 @@ pub struct CrnnModel {
 
 impl CrnnModel {
     pub fn new(config: CrnnConfig) -> Self {
-        let vocab = Vocabulary::from_ascii();
+        Self::new_with_vocab(config, Vocabulary::from_ascii())
+    }
+
+    /// Build a model with an explicit vocabulary (e.g. `Vocabulary::cjk()`).
+    /// `config.num_classes` is advisory — the FC layer is sized from `vocab`.
+    pub fn new_with_vocab(config: CrnnConfig, vocab: Vocabulary) -> Self {
         let num_classes = vocab.size();
         let cnn = CnnFeatureExtractor::new(&config);
 
@@ -1214,6 +1252,36 @@ mod tests {
     fn test_vocab_for_script_cjk() {
         let vocab = Vocabulary::for_script(crate::lang::unicode::Script::CJK);
         assert!(vocab.size() > 100, "CJK vocab should have many chars");
+    }
+
+    #[test]
+    fn test_vocab_cjk_covers_ascii_han_kana_punct() {
+        let vocab = Vocabulary::cjk();
+        // ASCII printable is included for mixed-script lines.
+        for ch in ['A', 'z', '0', ' ', '.', ','] {
+            assert!(vocab.char_to_idx.contains_key(&ch), "missing ASCII {ch:?}");
+        }
+        // Han ideographs, kana, and CJK punctuation round-trip through indices.
+        for text in ["中国人会工作", "こんにちは", "カタカナ", "，。！？"] {
+            let idx = vocab.text_to_indices(text);
+            assert!(
+                idx.iter().all(|&i| i != vocab.blank_idx),
+                "{text:?} has out-of-vocab chars"
+            );
+        }
+        // No duplicate chars (dedup must preserve first occurrence).
+        let unique: std::collections::HashSet<char> = vocab.chars.iter().copied().collect();
+        assert_eq!(unique.len(), vocab.chars.len());
+        assert_eq!(vocab.size(), vocab.chars.len() + 1);
+    }
+
+    #[test]
+    fn test_new_with_vocab_sizes_fc_from_vocab() {
+        let vocab = Vocabulary::cjk();
+        let model = CrnnModel::new_with_vocab(CrnnConfig::tiny(), vocab.clone());
+        assert_eq!(model.vocab.size(), vocab.size());
+        assert_eq!(model.fc_weight.nrows(), vocab.size());
+        assert_eq!(model.fc_bias.len(), vocab.size());
     }
 
     #[test]

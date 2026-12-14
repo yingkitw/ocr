@@ -47,8 +47,8 @@ fn main() {
 fn run() -> Result<()> {
     let args = Args::parse();
     println!(
-        "arm={} mode={} rounds={} batch={} candidates={} max_len={} seed={} exploit={:.2} hard={:.2}",
-        args.arm, args.mode, args.rounds, args.batch_size, args.candidates,
+        "arm={} mode={} script={} rounds={} batch={} candidates={} max_len={} seed={} exploit={:.2} hard={:.2}",
+        args.arm, args.mode, args.script, args.rounds, args.batch_size, args.candidates,
         args.max_text_len, args.seed, args.exploit_frac, args.hard_frac,
     );
     if let Some(cells) = &args.cells {
@@ -58,10 +58,26 @@ fn run() -> Result<()> {
     if args.tiny && args.init_from.is_some() {
         panic!("--tiny cannot be combined with --init-from (different shapes)");
     }
+    let cjk = args.script == "cjk";
     let base_model = match &args.init_from {
         Some(path) => {
             println!("init-from: {path}");
             ocr::recognition::loader::load_from_path(std::path::Path::new(path))?
+        }
+        None if cjk => {
+            // CJK vocab is ~5x the ASCII classes; keep the tiny CNN but
+            // widen the recurrent/FC path to hidden=64.
+            let vocab = ocr::recognition::crnn::Vocabulary::cjk();
+            let mut cfg = CrnnConfig::tiny();
+            cfg.hidden_size = 64;
+            cfg.num_classes = vocab.size();
+            println!(
+                "model: cjk-tiny (vocab={} cnn={:?} hidden={})",
+                vocab.size(),
+                cfg.cnn_channels,
+                cfg.hidden_size
+            );
+            ocr::recognition::crnn::CrnnModel::new_with_vocab(cfg, vocab)
         }
         None if args.tiny => {
             println!("model: tiny (cnn={:?} hidden={})", CrnnConfig::tiny().cnn_channels, CrnnConfig::tiny().hidden_size);
@@ -77,13 +93,32 @@ fn run() -> Result<()> {
     let mut fc_adam = AdamState::new_like(&trainer.model);
 
     // One generator per font-size band (font size + image height are fixed
-    // per generator; distortion is applied per-sample afterwards).
+    // per generator; distortion is applied per-sample afterwards). CJK mode
+    // uses only CJK-capable faces — Latin fonts render Han as tofu.
     let generators: Vec<TextLineGenerator> = (0..active::SIZE_BANDS.len())
         .map(|b| {
             let (font_size, image_height) = cell_size_band(b);
-            TextLineGenerator::with_size(font_size, image_height)
+            if cjk {
+                TextLineGenerator::with_cjk_size(font_size, image_height)
+            } else {
+                TextLineGenerator::with_size(font_size, image_height)
+            }
         })
         .collect();
+    if cjk {
+        println!("cjk fonts loaded per band: {:?}", generators.iter().map(|g| g.font_count()).collect::<Vec<_>>());
+    }
+
+    // Text pool: ASCII printable for latin; the model vocab for CJK so
+    // every sampled char has a label index (includes ASCII for mixed text).
+    let text_pool: Vec<char> = if cjk {
+        trainer.model.vocab.chars.clone()
+    } else {
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,!?;-:()\"'"
+            .iter()
+            .map(|&b| b as char)
+            .collect()
+    };
 
     // Fixed probe set: every cell × probe_per_cell texts, drawn from a
     // separate seed stream so it is independent of the training draws.
@@ -91,7 +126,7 @@ fn run() -> Result<()> {
     let mut probe: Vec<SyntheticSample> = Vec::new();
     for cell in 0..num_cells() {
         for _ in 0..args.probe_per_cell {
-            let text = random_text(&mut probe_rng, args.max_text_len);
+            let text = random_text(&mut probe_rng, args.max_text_len, &text_pool);
             probe.push(make_sample(&generators, &mut probe_rng, cell, &text));
         }
     }
@@ -107,9 +142,9 @@ fn run() -> Result<()> {
 
     for round in 1..=args.rounds {
         let batch = if args.arm == "adaptive" {
-            adaptive_batch(&trainer, &mut sampler, &mut rng, &generators, &args)
+            adaptive_batch(&trainer, &mut sampler, &mut rng, &generators, &args, &text_pool)
         } else {
-            uniform_batch(&mut rng, &generators, &args)
+            uniform_batch(&mut rng, &generators, &args, &text_pool)
         };
 
         let loss = if args.mode == "full" {
@@ -179,11 +214,11 @@ fn make_sample(
 }
 
 /// Same charset/length distribution as `TextLineGenerator::generate_random_texts`,
-/// but driven by a seeded RNG for reproducibility.
-fn random_text(rng: &mut StdRng, len: usize) -> String {
-    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,!?;-:()\"'";
+/// but driven by a seeded RNG for reproducibility. `pool` is the ASCII set
+/// for latin runs or the model vocab for `--script cjk`.
+fn random_text(rng: &mut StdRng, len: usize, pool: &[char]) -> String {
     (0..len)
-        .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
+        .map(|_| pool[rng.gen_range(0..pool.len())])
         .collect()
 }
 
@@ -208,11 +243,12 @@ fn uniform_batch(
     rng: &mut StdRng,
     generators: &[TextLineGenerator],
     args: &Args,
+    text_pool: &[char],
 ) -> Vec<SyntheticSample> {
     (0..args.batch_size)
         .map(|_| {
             let cell = draw_cell(args, rng);
-            let text = random_text(rng, args.max_text_len);
+            let text = random_text(rng, args.max_text_len, text_pool);
             make_sample(generators, rng, cell, &text)
         })
         .collect()
@@ -227,6 +263,7 @@ fn adaptive_batch(
     rng: &mut StdRng,
     generators: &[TextLineGenerator],
     args: &Args,
+    text_pool: &[char],
 ) -> Vec<SyntheticSample> {
     let n_candidates = args.batch_size * args.candidates;
     let mut samples = Vec::with_capacity(n_candidates);
@@ -250,7 +287,7 @@ fn adaptive_batch(
                 cell = allowed[rng.gen_range(0..allowed.len())];
             }
         }
-        let text = random_text(rng, args.max_text_len);
+        let text = random_text(rng, args.max_text_len, text_pool);
         let sample = make_sample(generators, rng, cell, &text);
         let pred = trainer.model.recognize_from_sample(&sample);
         let err = sample_error(&pred, &sample.ground_truth);
@@ -333,6 +370,7 @@ struct Args {
     init_from: Option<String>,
     cells: Option<Vec<usize>>,
     tiny: bool,
+    script: String,
 }
 
 impl Args {
@@ -355,6 +393,7 @@ impl Args {
             init_from: None,
             cells: None,
             tiny: false,
+            script: "latin".to_string(),
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -377,6 +416,7 @@ impl Args {
                 "--output" | "-o" => a.output = Some(iter.next().unwrap()),
                 "--init-from" => a.init_from = Some(iter.next().unwrap()),
                 "--tiny" => a.tiny = true,
+                "--script" => a.script = iter.next().unwrap(),
                 "--cells" => {
                     a.cells = Some(
                         iter.next()
@@ -392,6 +432,9 @@ impl Args {
                 }
                 other => panic!("unknown flag: {other}"),
             }
+        }
+        if !matches!(a.script.as_str(), "latin" | "cjk") {
+            panic!("--script must be latin|cjk, got {}", a.script);
         }
         a
     }
@@ -429,4 +472,8 @@ Options:
   --cells <LIST>          comma-separated cell indices to train on
                           (e.g. '0,1,2' = clean distortion only);
                           probe still covers all cells         [default: all]
+  --script <NAME>         latin|cjk — cjk uses Vocabulary::cjk(),
+                          CJK-capable fonts, and vocab-wide text
+                          sampling (implies a tiny-width CJK model
+                          unless --init-from is given)        [default: latin]
 ";

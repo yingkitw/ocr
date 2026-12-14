@@ -52,9 +52,26 @@ fn run() -> Result<()> {
         args.images, args.rounds, args.batch_size, args.real_frac, args.learning_rate, args.seed, args.labels, args.placement,
     );
 
+    let cjk = args.script == "cjk";
     // ---- Harvest pseudo-labeled line crops -------------------------------
-    let teacher = ocr::webocr::TemplateOcr::new()
-        .map_err(|e| ocr::utils::OcrError::ModelLoad(e))?;
+    // CJK mode uses the union template library (Han + Kana + Hangul +
+    // ASCII, ~97k templates) as the teacher; latin keeps the ASCII lib.
+    let teacher = if cjk {
+        println!("building CJK template teacher (union library)...");
+        ocr::webocr::TemplateOcr::with_system_cjk()
+            .map_err(|e| ocr::utils::OcrError::ModelLoad(e))?
+    } else {
+        ocr::webocr::TemplateOcr::new()
+            .map_err(|e| ocr::utils::OcrError::ModelLoad(e))?
+    };
+    // Labels must be representable in the student vocab or CTC targets
+    // collapse to blank. CJK mode admits any char in Vocabulary::cjk()
+    // (ASCII + Han + Kana + CJK punctuation); latin keeps ' '..='~'.
+    let label_vocab = if cjk {
+        Some(ocr::recognition::crnn::Vocabulary::cjk())
+    } else {
+        None
+    };
     let files = collect_images(&args.images)?;
     println!("scanning {} image file(s) for text lines...", files.len());
 
@@ -78,7 +95,11 @@ fn run() -> Result<()> {
         let result = teacher.recognize(&webocr_gray);
         for line in &result.lines {
             lines_seen += 1;
-            if !line.text.chars().all(|c| (' '..='~').contains(&c)) {
+            let charset_ok = match &label_vocab {
+                Some(v) => line.text.chars().all(|c| v.char_to_idx.contains_key(&c)),
+                None => line.text.chars().all(|c| (' '..='~').contains(&c)),
+            };
+            if !charset_ok {
                 rejected_ascii += 1;
                 continue;
             }
@@ -164,6 +185,13 @@ fn run() -> Result<()> {
             println!("init-from: {path}");
             ocr::recognition::loader::load_from_path(Path::new(path))?
         }
+        None if cjk => {
+            let vocab = ocr::recognition::crnn::Vocabulary::cjk();
+            let mut cfg = CrnnConfig::tiny();
+            cfg.hidden_size = 64;
+            cfg.num_classes = vocab.size();
+            ocr::recognition::crnn::CrnnModel::new_with_vocab(cfg, vocab)
+        }
         None => ocr::recognition::crnn::CrnnModel::new(CrnnConfig::default()),
     };
     let mut trainer = CrnnTrainer::new(base_model)
@@ -171,13 +199,28 @@ fn run() -> Result<()> {
         .with_dctc_lambda(args.dctc_lambda)
         .with_batch_size(args.batch_size);
     let mut adam = FullAdamState::new_like(&trainer.model);
+    if cjk {
+        println!("student vocab size: {}", trainer.model.vocab.size());
+    }
 
     let generators: Vec<TextLineGenerator> = (0..active::SIZE_BANDS.len())
         .map(|b| {
             let (font_size, image_height) = cell_size_band(b);
-            TextLineGenerator::with_size(font_size, image_height)
+            if cjk {
+                TextLineGenerator::with_cjk_size(font_size, image_height)
+            } else {
+                TextLineGenerator::with_size(font_size, image_height)
+            }
         })
         .collect();
+    let text_pool: Vec<char> = if cjk {
+        trainer.model.vocab.chars.clone()
+    } else {
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,!?;-:()\"'"
+            .iter()
+            .map(|&b| b as char)
+            .collect()
+    };
 
     // Fixed clean-cell probe (cells 0,1,2 = distortion level 0) so the
     // metric tracks the distribution this run actually trains on.
@@ -185,7 +228,7 @@ fn run() -> Result<()> {
     let mut probe: Vec<SyntheticSample> = Vec::new();
     for band in 0..active::SIZE_BANDS.len() {
         for _ in 0..args.probe_per_cell {
-            let text = random_text(&mut probe_rng, args.max_len.min(16));
+            let text = random_text(&mut probe_rng, args.max_len.min(16), &text_pool);
             probe.push(generators[band].generate(&text));
         }
     }
@@ -254,7 +297,7 @@ fn run() -> Result<()> {
         }
         while batch.len() < args.batch_size {
             let band = rng.gen_range(0..generators.len());
-            let text = random_text(&mut rng, args.max_len.min(16));
+            let text = random_text(&mut rng, args.max_len.min(16), &text_pool);
             batch.push(generators[band].generate(&text));
         }
 
@@ -371,12 +414,10 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Same charset/length distribution as `rsi_train::random_text`.
-fn random_text(rng: &mut StdRng, len: usize) -> String {
-    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,!?;-:()\"'";
-    (0..len)
-        .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
-        .collect()
+/// Same charset/length distribution as `rsi_train::random_text`; `pool`
+/// is the ASCII set for latin or the model vocab for `--script cjk`.
+fn random_text(rng: &mut StdRng, len: usize, pool: &[char]) -> String {
+    (0..len).map(|_| pool[rng.gen_range(0..pool.len())]).collect()
 }
 
 fn probe_cer(trainer: &CrnnTrainer, probe: &[SyntheticSample]) -> f32 {
@@ -427,6 +468,7 @@ struct Args {
     dctc_lambda: f32,
     output: Option<String>,
     dump_crops: Option<String>,
+    script: String,
 }
 
 impl Args {
@@ -451,6 +493,7 @@ impl Args {
             dctc_lambda: 0.0,
             output: None,
             dump_crops: None,
+            script: "latin".to_string(),
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -476,6 +519,7 @@ impl Args {
                 "--dctc" => a.dctc_lambda = iter.next().unwrap().parse().unwrap(),
                 "--output" | "-o" => a.output = Some(iter.next().unwrap()),
                 "--dump-crops" => a.dump_crops = Some(iter.next().unwrap()),
+                "--script" => a.script = iter.next().unwrap(),
                 "--help" | "-h" => {
                     println!("{}", USAGE);
                     std::process::exit(0);
@@ -485,6 +529,9 @@ impl Args {
         }
         if a.images.is_empty() {
             panic!("--images is required (file or directory, comma-separated)");
+        }
+        if !matches!(a.script.as_str(), "latin" | "cjk") {
+            panic!("--script must be latin|cjk, got {}", a.script);
         }
         a
     }
@@ -521,4 +568,7 @@ Options:
   --lr <F>               Adam learning rate              [default: 0.001]
   -o, --output <PATH>    save best-probe model here
   --dump-crops <DIR>     save kept line crops as PNGs (label QA)
+  --script <NAME>        latin|cjk — cjk uses the union template teacher,
+                         Vocabulary::cjk() label filter, and CJK fonts
+                                                        [default: latin]
 ";

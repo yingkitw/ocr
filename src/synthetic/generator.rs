@@ -74,6 +74,31 @@ impl TextLineGenerator {
         }
     }
 
+    /// Create with a specific font size and image height, using ONLY
+    /// CJK-capable system faces. Latin fonts lack Han/kana glyphs and
+    /// would render tofu boxes, so the pool is kept separate from
+    /// `default_font_datas`.
+    pub fn with_cjk_size(font_size: f32, image_height: u32) -> Self {
+        let mut fonts = Vec::new();
+        for data in Self::cjk_font_datas() {
+            if fonts.len() >= 12 {
+                break;
+            }
+            if let Some(font) = Font::try_from_vec(data) {
+                fonts.push(font);
+            }
+        }
+        Self {
+            fonts,
+            font_size,
+            image_height,
+            background_color: Luma([255]),
+            text_color: Luma([0]),
+            padding: 16,
+            variable_spacing: false,
+        }
+    }
+
     /// Number of loaded fonts (0 = bitmap fallback)
     pub fn font_count(&self) -> usize {
         self.fonts.len()
@@ -282,6 +307,66 @@ impl TextLineGenerator {
         ] {
             if let Ok(data) = std::fs::read(p) {
                 out.push(data);
+            }
+        }
+        out
+    }
+
+    /// CJK-capable font files, one entry per face (first existing path per
+    /// face wins). Covers the Han + Kana blocks; Hangul needs a Korean face
+    /// and is not covered here. `.ttc` collections load at face index 0.
+    fn cjk_font_datas() -> Vec<Vec<u8>> {
+        let faces: &[&[&str]] = &[
+            // sans (go-to Chinese face on macOS)
+            &[
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "C:/Windows/Fonts/msyh.ttc",
+            ],
+            // sans bold / second sans
+            &[
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                "C:/Windows/Fonts/msyhbd.ttc",
+            ],
+            // heiti light
+            &["/System/Library/Fonts/STHeiti Light.ttc"],
+            // serif / song
+            &[
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                "C:/Windows/Fonts/simsun.ttc",
+            ],
+            // supplementary serif (SimSun/variable Noto often live in the
+            // user font dir rather than the system Supplemental folder)
+            &[
+                "/System/Library/Fonts/Supplemental/SimSun.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            ],
+            // variable sans
+            &["/System/Library/Fonts/Supplemental/NotoSansSC-VariableFont_wght.ttf"],
+        ];
+        let mut out = Vec::new();
+        for paths in faces {
+            for p in *paths {
+                if let Ok(data) = std::fs::read(p) {
+                    out.push(data);
+                    break;
+                }
+            }
+        }
+        // User-font-dir fallbacks (~/Library/Fonts on macOS).
+        if let Ok(home) = std::env::var("HOME") {
+            for name in [
+                "SimSun.ttf",
+                "NotoSansSC-VariableFont_wght.ttf",
+                "NotoSansCJK-Regular.ttc",
+            ] {
+                let p = format!("{home}/Library/Fonts/{name}");
+                if let Ok(data) = std::fs::read(&p) {
+                    out.push(data);
+                }
             }
         }
         out

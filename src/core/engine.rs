@@ -942,9 +942,35 @@ impl OcrEngine {
                 self.recognize_with_template(image).await
             }
             crate::core::config::RecognitionEngine::LSTM => {
-                self.recognize_with_crnn(image, layout).await
+                // The CRNN vocabulary is ASCII-only — there is no trained
+                // CJK recognizer. Route CJK input to the template engine,
+                // whose union library is the only CJK-capable path.
+                if self.routes_to_template(image) {
+                    self.recognize_with_template(image).await
+                } else {
+                    self.recognize_with_crnn(image, layout).await
+                }
             }
         }
+    }
+
+    /// Whether this image should be recognized by the template engine
+    /// even when the configured engine is LSTM: explicit CJK language
+    /// codes (`zh`/`ja`/`ko`/`cjk`, incl. `a+b` specs) always route;
+    /// `auto` routes on the geometric script guess.
+    fn routes_to_template(&self, image: &OcrImage) -> bool {
+        let lang = self.config.recognition.language.to_ascii_lowercase();
+        if lang
+            .split('+')
+            .any(|l| matches!(l.trim(), "zh" | "ja" | "ko" | "cjk"))
+        {
+            return true;
+        }
+        if !lang.eq_ignore_ascii_case("auto") {
+            return false;
+        }
+        crate::lang::script_geometry::geometry_script_guess(image).script
+            == crate::lang::unicode::Script::CJK
     }
 
     /// Recognize text with the WebOCR template-matching engine.

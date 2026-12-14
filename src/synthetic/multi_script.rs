@@ -26,9 +26,9 @@ impl ScriptCharPool {
         .chars()
         .collect();
 
-        let hiragana: Vec<char> = (0x3040..=0x309F).map(|c| c as u8 as char).collect();
-        let katakana: Vec<char> = (0x30A0..=0x30FF).map(|c| c as u8 as char).collect();
-        let hangul: Vec<char> = (0xAC00..=0xAC1F).map(|c| c as u8 as char).collect();
+        let hiragana: Vec<char> = (0x3041..=0x3096).filter_map(std::char::from_u32).collect();
+        let katakana: Vec<char> = (0x30A1..=0x30FA).filter_map(std::char::from_u32).collect();
+        let hangul: Vec<char> = (0xAC00..=0xAC1F).filter_map(std::char::from_u32).collect();
 
         [ideographs, hiragana, katakana, hangul].concat()
     }
