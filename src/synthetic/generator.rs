@@ -34,11 +34,15 @@ pub struct TextLineGenerator {
 impl Default for TextLineGenerator {
     fn default() -> Self {
         let mut fonts = Vec::new();
-        // Load built-in monospace font data if available, otherwise use empty vec
-        if let Some(font_data) = Self::default_font_data()
-            && let Some(font) = Font::try_from_vec(font_data)
-        {
-            fonts.push(font);
+        // Load a curated pool of system fonts for appearance diversity.
+        // Empty vec => bitmap-font fallback downstream.
+        for data in Self::default_font_datas() {
+            if fonts.len() >= 24 {
+                break;
+            }
+            if let Some(font) = Font::try_from_vec(data) {
+                fonts.push(font);
+            }
         }
 
         Self {
@@ -98,12 +102,14 @@ impl TextLineGenerator {
     }
 
     fn generate_with_options(&self, text: &str, font_index: Option<usize>) -> SyntheticSample {
-        // Use TTF font rendering if fonts are available
-        if let Some(font) = font_index
-            .and_then(|idx| self.fonts.get(idx))
-            .or_else(|| self.fonts.first())
-        {
-            return self.render_with_ttf(text, font);
+        // Use TTF font rendering if fonts are available. With no explicit
+        // index, pick deterministically from the text hash so seeded runs
+        // stay reproducible while samples vary across typefaces.
+        if !self.fonts.is_empty() {
+            let idx = font_index.unwrap_or_else(|| Self::font_index_for(text, self.fonts.len()));
+            if let Some(font) = self.fonts.get(idx) {
+                return self.render_with_ttf(text, font);
+            }
         }
 
         // Fallback: bitmap font rendering (no TTF fonts available)
@@ -211,24 +217,74 @@ impl TextLineGenerator {
         (width as u32).max(1)
     }
 
-    fn default_font_data() -> Option<Vec<u8>> {
-        // Try to load a system monospace font
-        let candidates = [
-            "/System/Library/Fonts/Monaco.dfont",
-            "/System/Library/Fonts/Courier.dfont",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
-            "C:/Windows/Fonts/consola.ttf",
-            "C:/Windows/Fonts/cour.ttf",
-        ];
+    /// FNV-1a hash → font index. Deterministic per text so seeded training
+    /// and probe sets remain reproducible across runs and machines.
+    fn font_index_for(text: &str, n_fonts: usize) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in text.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h % n_fonts as u64) as usize
+    }
 
-        for path in &candidates {
-            if let Ok(data) = std::fs::read(path) {
-                return Some(data);
+    /// Candidate system font paths, ordered by diversity value. Multiple OS
+    /// roots are tried; missing paths are skipped. Covers sans/serif/mono/
+    /// display/casual categories so samples vary in stroke contrast, width,
+    /// and terminal style — the appearance axes a single-font corpus lacks.
+    fn default_font_datas() -> Vec<Vec<u8>> {
+        const SUPP: &str = "/System/Library/Fonts/Supplemental";
+        const SYS: &str = "/System/Library/Fonts";
+        const LINUX: &str = "/usr/share/fonts/truetype";
+        const WIN: &str = "C:/Windows/Fonts";
+        let names = [
+            // sans
+            "Arial.ttf", "Verdana.ttf", "Trebuchet MS.ttf", "Helvetica.ttc",
+            "Arial Narrow.ttf", "Geneva.ttf", "Tahoma.ttf",
+            // serif
+            "Georgia.ttf", "Times New Roman.ttf", "Palatino.ttf",
+            "Baskerville.ttc", "Hoefler Text.ttc", "Cambria.ttf",
+            // mono
+            "Courier New.ttf", "Monaco.ttf", "Consolas.ttf",
+            // display / casual
+            "Impact.ttf", "Arial Black.ttf", "Comic Sans MS.ttf",
+            "Chalkboard.ttc", "MarkerFelt.ttc", "AmericanTypewriter.ttc",
+            // rounded / script-ish
+            "Arial Rounded Bold.ttf", "Noteworthy.ttc", "Bradley Hand.ttc",
+        ];
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            for root in [SUPP, SYS, LINUX, WIN] {
+                let p = format!("{root}/{name}");
+                if seen.contains(&p) {
+                    continue;
+                }
+                if let Ok(data) = std::fs::read(&p) {
+                    seen.insert(p);
+                    out.push(data);
+                    break;
+                }
             }
         }
-        None
+        // Linux/Windows fallbacks not covered by the names above.
+        for p in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/georgia.ttf",
+            "C:/Windows/Fonts/times.ttf",
+            "C:/Windows/Fonts/consola.ttf",
+        ] {
+            if let Ok(data) = std::fs::read(p) {
+                out.push(data);
+            }
+        }
+        out
     }
 }
 
