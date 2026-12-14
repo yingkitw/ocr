@@ -29,6 +29,8 @@ pub struct CrnnTrainer {
     pub learning_rate: f32,
     pub batch_size: usize,
     pub distortion: DistortionConfig,
+    /// DCTC self-distillation weight (arXiv:2308.08806); 0.0 = plain CTC.
+    pub dctc_lambda: f32,
 }
 
 /// Adam state for the FC layer
@@ -94,11 +96,20 @@ impl CrnnTrainer {
             learning_rate: 0.001,
             batch_size: 32,
             distortion: DistortionConfig::mild(),
+            dctc_lambda: 0.0,
         }
     }
 
     pub fn with_learning_rate(mut self, lr: f32) -> Self {
         self.learning_rate = lr;
+        self
+    }
+
+    /// Enable DCTC self-distillation regularization (Zhang et al., AAAI 2024,
+    /// arXiv:2308.08806). `lambda` weights the framewise distillation term;
+    /// the paper uses 0.025 for English STR. 0.0 disables (plain CTC).
+    pub fn with_dctc_lambda(mut self, lambda: f32) -> Self {
+        self.dctc_lambda = lambda;
         self
     }
 
@@ -384,12 +395,22 @@ impl CrnnTrainer {
 
             // CTC loss + gradient
             let logits_flat: Vec<f32> = logits.iter().copied().collect();
-            let (loss, grad) = ctc_loss_and_grad(
-                &logits_flat,
-                &gt_indices,
-                num_classes,
-                self.model.vocab.blank_idx,
-            );
+            let (loss, grad) = if self.dctc_lambda > 0.0 {
+                crate::training::ctc::dctc_loss_and_grad(
+                    &logits_flat,
+                    &gt_indices,
+                    num_classes,
+                    self.model.vocab.blank_idx,
+                    self.dctc_lambda,
+                )
+            } else {
+                ctc_loss_and_grad(
+                    &logits_flat,
+                    &gt_indices,
+                    num_classes,
+                    self.model.vocab.blank_idx,
+                )
+            };
             if !loss.is_finite() {
                 continue;
             }

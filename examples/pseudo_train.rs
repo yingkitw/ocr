@@ -168,6 +168,7 @@ fn run() -> Result<()> {
     };
     let mut trainer = CrnnTrainer::new(base_model)
         .with_learning_rate(args.learning_rate)
+        .with_dctc_lambda(args.dctc_lambda)
         .with_batch_size(args.batch_size);
     let mut adam = FullAdamState::new_like(&trainer.model);
 
@@ -381,6 +382,7 @@ struct Args {
     eval_every: usize,
     probe_per_cell: usize,
     learning_rate: f32,
+    dctc_lambda: f32,
     output: Option<String>,
     dump_crops: Option<String>,
 }
@@ -402,6 +404,7 @@ impl Args {
             eval_every: 5,
             probe_per_cell: 8,
             learning_rate: 0.001,
+            dctc_lambda: 0.0,
             output: None,
             dump_crops: None,
         };
@@ -424,6 +427,7 @@ impl Args {
                 "--lr" | "--learning-rate" => {
                     a.learning_rate = iter.next().unwrap().parse().unwrap()
                 }
+                "--dctc" => a.dctc_lambda = iter.next().unwrap().parse().unwrap(),
                 "--output" | "-o" => a.output = Some(iter.next().unwrap()),
                 "--dump-crops" => a.dump_crops = Some(iter.next().unwrap()),
                 "--help" | "-h" => {

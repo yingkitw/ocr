@@ -71,6 +71,7 @@ fn run() -> Result<()> {
     };
     let mut trainer = CrnnTrainer::new(base_model)
         .with_learning_rate(args.learning_rate)
+        .with_dctc_lambda(args.dctc_lambda)
         .with_batch_size(args.batch_size);
     let mut full_adam = FullAdamState::new_like(&trainer.model);
     let mut fc_adam = AdamState::new_like(&trainer.model);
@@ -327,6 +328,7 @@ struct Args {
     hard_frac: f32,
     probe_per_cell: usize,
     learning_rate: f32,
+    dctc_lambda: f32,
     output: Option<String>,
     init_from: Option<String>,
     cells: Option<Vec<usize>>,
@@ -348,6 +350,7 @@ impl Args {
             hard_frac: 0.75,
             probe_per_cell: 6,
             learning_rate: 0.001,
+            dctc_lambda: 0.0,
             output: None,
             init_from: None,
             cells: None,
@@ -370,6 +373,7 @@ impl Args {
                 "--lr" | "--learning-rate" => {
                     a.learning_rate = iter.next().unwrap().parse().unwrap()
                 }
+                "--dctc" => a.dctc_lambda = iter.next().unwrap().parse().unwrap(),
                 "--output" | "-o" => a.output = Some(iter.next().unwrap()),
                 "--init-from" => a.init_from = Some(iter.next().unwrap()),
                 "--tiny" => a.tiny = true,
@@ -416,6 +420,7 @@ Options:
                                                         [default: 0.75]
   --probe-per-cell <N>    probe texts per sampling cell   [default: 6]
   --lr <F>                Adam learning rate              [default: 0.001]
+  --dctc <F>              DCTC self-distillation weight     [default: 0.0 = off]
   -o, --output <PATH>     save best-probe model here
   --init-from <PATH>      warm-start weights (OCR1 model)
   --tiny                  train CrnnConfig::tiny() (half channels/hidden)

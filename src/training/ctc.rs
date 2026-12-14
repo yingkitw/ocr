@@ -263,6 +263,77 @@ pub fn ctc_loss_batch(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// DCTC loss + gradient: self-distillation-regularized CTC
+/// (Zhang et al., "Self-distillation Regularized CTC Loss for Text
+/// Recognition", AAAI 2024, arXiv:2308.08806).
+///
+/// `L = L_CTC + lambda * L_distill`, where the framewise distillation target
+/// is the MAP latent alignment `z*_t = argmin_c G(c,t)/P(c,t)` — `G` is the
+/// CTC gradient w.r.t. the logits returned by [`ctc_loss_and_grad`] and `P`
+/// the per-frame softmax. `L_distill` is a hard-target cross-entropy over
+/// frames (summed over `t`, matching the paper's Eq. 1). `lambda = 0`
+/// recovers plain CTC exactly.
+pub fn dctc_loss_and_grad(
+    logits: &[f32],
+    targets: &[usize],
+    num_classes: usize,
+    blank: usize,
+    lambda: f32,
+) -> (f32, Vec<f32>) {
+    let t = logits.len() / num_classes;
+    let (ctc_loss, mut grad) = ctc_loss_and_grad(logits, targets, num_classes, blank);
+    if lambda == 0.0 {
+        return (ctc_loss, grad);
+    }
+
+    // Per-frame softmax probabilities P (stable).
+    let mut probs = vec![0.0f32; logits.len()];
+    for ti in 0..t {
+        let row = &logits[ti * num_classes..(ti + 1) * num_classes];
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for j in 0..num_classes {
+            let e = (row[j] - max).exp();
+            probs[ti * num_classes + j] = e;
+            sum += e;
+        }
+        for j in 0..num_classes {
+            probs[ti * num_classes + j] /= sum;
+        }
+    }
+
+    // z*_t = argmin_c G(c,t)/P(c,t). P ~ 0 => ratio +inf so the class is
+    // never selected unless every ratio is infinite.
+    let mut distill_loss = 0.0f32;
+    let mut z_star = vec![blank; t];
+    for ti in 0..t {
+        let mut best_c = blank;
+        let mut best_ratio = f32::INFINITY;
+        for c in 0..num_classes {
+            let p = probs[ti * num_classes + c];
+            let g = grad[ti * num_classes + c];
+            let ratio = if p > 1e-20 { g / p } else { f32::INFINITY };
+            if ratio < best_ratio {
+                best_ratio = ratio;
+                best_c = c;
+            }
+        }
+        z_star[ti] = best_c;
+        distill_loss += -probs[ti * num_classes + best_c].max(1e-30).ln();
+    }
+
+    // d(-log P(z*_t,t)) / d logits(c,t) = P(c,t) - 1[c == z*_t].
+    for ti in 0..t {
+        for c in 0..num_classes {
+            let ce_grad = probs[ti * num_classes + c]
+                - if c == z_star[ti] { 1.0 } else { 0.0 };
+            grad[ti * num_classes + c] += lambda * ce_grad;
+        }
+    }
+
+    (ctc_loss + lambda * distill_loss, grad)
+}
+
 fn log_softmax_2d(logits: &[f32], t: usize, c: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; t * c];
     for ti in 0..t {
@@ -484,5 +555,37 @@ mod tests {
                 "seed {seed}: CTC loss must be ≥ 0 (or +inf for impossible alignments), got {loss}"
             );
         }
+    }
+    #[test]
+    fn test_dctc_lambda_zero_matches_ctc() {
+        let (t, c, blank) = (12usize, 8usize, 0usize);
+        let logits: Vec<f32> = (0..t * c).map(|i| ((i * 37) % 11) as f32 - 5.0).collect();
+        let targets = vec![3usize, 5, 3];
+        let (l0, g0) = ctc_loss_and_grad(&logits, &targets, c, blank);
+        let (l1, g1) = dctc_loss_and_grad(&logits, &targets, c, blank, 0.0);
+        assert_eq!(l0, l1);
+        assert_eq!(g0, g1);
+    }
+
+    #[test]
+    fn test_dctc_loss_and_grad_finite() {
+        let (t, c, blank) = (16usize, 10usize, 0usize);
+        let logits: Vec<f32> = (0..t * c).map(|i| ((i * 53) % 17) as f32 - 8.0).collect();
+        let targets = vec![2usize, 4, 6, 4];
+        let (loss, grad) = dctc_loss_and_grad(&logits, &targets, c, blank, 0.05);
+        assert!(loss.is_finite());
+        assert_eq!(grad.len(), logits.len());
+        assert!(grad.iter().all(|g| g.is_finite()));
+    }
+
+    #[test]
+    fn test_dctc_distill_term_nonnegative() {
+        // lambda>0 must raise the loss by a non-negative distillation term.
+        let (t, c, blank) = (12usize, 8usize, 0usize);
+        let logits: Vec<f32> = (0..t * c).map(|i| ((i * 29) % 13) as f32 - 6.0).collect();
+        let targets = vec![1usize, 3, 5];
+        let (l_ctc, _) = ctc_loss_and_grad(&logits, &targets, c, blank);
+        let (l_dctc, _) = dctc_loss_and_grad(&logits, &targets, c, blank, 0.05);
+        assert!(l_dctc >= l_ctc, "DCTC loss {l_dctc} < CTC loss {l_ctc}");
     }
 }
