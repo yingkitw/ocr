@@ -222,6 +222,29 @@ impl Vocabulary {
         }
     }
 
+    /// Reduced CJK vocabulary for capacity probing: the first `n` frequent
+    /// hanzi plus CJK punctuation — no ASCII or kana. Isolates whether the
+    /// full 388-class vocab is the binding constraint at small-data scale.
+    pub fn cjk_hanzi(n: usize) -> Self {
+        let mut chars: Vec<char> = CJK_HANZI.chars().take(n).collect();
+        chars.extend(
+            ['、', '。', '，', '！', '？', '；', '：', '「', '」', '（', '）', '《', '》', '…', '—', '～']
+                .iter()
+                .copied(),
+        );
+        let mut seen = std::collections::HashSet::new();
+        chars.retain(|c| seen.insert(*c));
+        let mut char_to_idx = std::collections::HashMap::new();
+        for (i, &ch) in chars.iter().enumerate() {
+            char_to_idx.insert(ch, i + 1);
+        }
+        Self {
+            chars,
+            char_to_idx,
+            blank_idx: 0,
+        }
+    }
+
     pub fn size(&self) -> usize {
         self.chars.len() + 1 // +1 for blank
     }

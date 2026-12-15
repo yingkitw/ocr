@@ -28,7 +28,7 @@ use ocr::recognition::model_format;
 use ocr::synthetic::distortion::apply_distortions_with_rng;
 use ocr::synthetic::{SyntheticSample, TextLineGenerator};
 use ocr::training::active::{
-    self, AdaptiveSampler, cell_coords, cell_distortion, cell_size_band, hardest_first,
+    self, AdaptiveSampler, cell_coords, cell_distortion, cell_size_band_for, hardest_first,
     num_cells,
 };
 use ocr::training::crnn_trainer::{levenshtein_distance, AdamState, CrnnTrainer, FullAdamState};
@@ -58,21 +58,56 @@ fn run() -> Result<()> {
     if args.tiny && args.init_from.is_some() {
         panic!("--tiny cannot be combined with --init-from (different shapes)");
     }
-    let cjk = args.script == "cjk";
+    let cjk = args.script.starts_with("cjk");
     let base_model = match &args.init_from {
         Some(path) => {
             println!("init-from: {path}");
             ocr::recognition::loader::load_from_path(std::path::Path::new(path))?
         }
+        None if args.script == "cjk-lite" => {
+            // Capacity probe: ~100 hanzi + punctuation ≈ 117 classes —
+            // near-ASCII difficulty. Isolates vocab size as the constraint.
+            let vocab = ocr::recognition::crnn::Vocabulary::cjk_hanzi(100);
+            let mut cfg = if args.big {
+                let mut c = CrnnConfig::default();
+                c.input_height = 64;
+                c.hidden_size = 128;
+                c
+            } else {
+                let mut c = CrnnConfig::tiny();
+                c.hidden_size = 64;
+                c.input_height = 64; // dense hanzi need 2x the Latin frame height
+                c
+            };
+            cfg.num_classes = vocab.size();
+            println!(
+                "model: cjk-lite-{} (vocab={} cnn={:?} hidden={})",
+                if args.big { "big" } else { "tiny" },
+                vocab.size(),
+                cfg.cnn_channels,
+                cfg.hidden_size
+            );
+            ocr::recognition::crnn::CrnnModel::new_with_vocab(cfg, vocab)
+        }
         None if cjk => {
             // CJK vocab is ~5x the ASCII classes; keep the tiny CNN but
             // widen the recurrent/FC path to hidden=64.
             let vocab = ocr::recognition::crnn::Vocabulary::cjk();
-            let mut cfg = CrnnConfig::tiny();
-            cfg.hidden_size = 64;
+            let mut cfg = if args.big {
+                let mut c = CrnnConfig::default();
+                c.input_height = 64;
+                c.hidden_size = 128;
+                c
+            } else {
+                let mut c = CrnnConfig::tiny();
+                c.hidden_size = 64;
+                c.input_height = 64; // dense hanzi need 2x the Latin frame height
+                c
+            };
             cfg.num_classes = vocab.size();
             println!(
-                "model: cjk-tiny (vocab={} cnn={:?} hidden={})",
+                "model: cjk-{} (vocab={} cnn={:?} hidden={})",
+                if args.big { "big" } else { "tiny" },
                 vocab.size(),
                 cfg.cnn_channels,
                 cfg.hidden_size
@@ -97,7 +132,7 @@ fn run() -> Result<()> {
     // uses only CJK-capable faces — Latin fonts render Han as tofu.
     let generators: Vec<TextLineGenerator> = (0..active::SIZE_BANDS.len())
         .map(|b| {
-            let (font_size, image_height) = cell_size_band(b);
+            let (font_size, image_height) = cell_size_band_for(cjk, b);
             if cjk {
                 TextLineGenerator::with_cjk_size(font_size, image_height)
             } else {
@@ -120,31 +155,63 @@ fn run() -> Result<()> {
             .collect()
     };
 
+    // Curriculum char restriction: --top-chars N limits TRAINING texts to
+    // the first N pool chars (CJK pools are frequency-ordered, so this is
+    // the most common glyphs). The probe set always uses the full pool.
+    let train_pool: &[char] = if args.top_chars > 0 && args.top_chars < text_pool.len() {
+        &text_pool[..args.top_chars]
+    } else {
+        &text_pool
+    };
+    if args.top_chars > 0 {
+        println!("train+probe pool restricted to {} chars", train_pool.len());
+    }
+
+    // Optional frequency-skewed char sampling for training texts (Zipf
+    // weight (rank+1)^-skew over the pool order — CJK pools are
+    // frequency-ordered, so common hanzi get far more exposures). The
+    // probe set stays uniform: it must measure true generalization.
+    let cum_weights = if args.skew > 0.0 {
+        let mut cum = Vec::with_capacity(train_pool.len());
+        let mut acc = 0.0f64;
+        for (i, _) in train_pool.iter().enumerate() {
+            acc += 1.0 / (i as f64 + 1.0).powf(args.skew as f64);
+            cum.push(acc);
+        }
+        Some(cum)
+    } else {
+        None
+    };
+
     // Fixed probe set: every cell × probe_per_cell texts, drawn from a
     // separate seed stream so it is independent of the training draws.
     let mut probe_rng = StdRng::seed_from_u64(args.seed ^ 0x5EED_5EED);
     let mut probe: Vec<SyntheticSample> = Vec::new();
     for cell in 0..num_cells() {
         for _ in 0..args.probe_per_cell {
-            let text = random_text(&mut probe_rng, args.max_text_len, &text_pool);
-            probe.push(make_sample(&generators, &mut probe_rng, cell, &text));
+            let text = random_text(&mut probe_rng, args.max_text_len, train_pool);
+            probe.push(make_sample(&generators, &mut probe_rng, cell, &text, false));
         }
     }
 
     let mut sampler = AdaptiveSampler::new(args.seed, args.exploit_frac);
     let mut rng = StdRng::seed_from_u64(args.seed);
-    let mut best_cer = f32::INFINITY;
-    let started = Instant::now();
-
-    // Baseline probe CER before any training.
+    // Baseline probe CER before any training. The entry model (init-from
+    // warm start or fresh init) is keep-best eligible per the RSI loop
+    // contract — a regressed stage must not ship a worse checkpoint.
     let base_cer = probe_cer(&trainer, &probe);
     println!("probe baseline: cer={:.2}%  ({} samples)", base_cer * 100.0, probe.len());
+    let mut best_cer = base_cer;
+    if let Some(out) = &args.output {
+        save_model(&trainer.model, out);
+    }
+    let started = Instant::now();
 
     for round in 1..=args.rounds {
         let batch = if args.arm == "adaptive" {
-            adaptive_batch(&trainer, &mut sampler, &mut rng, &generators, &args, &text_pool)
+            adaptive_batch(&trainer, &mut sampler, &mut rng, &generators, &args, train_pool, cum_weights.as_deref())
         } else {
-            uniform_batch(&mut rng, &generators, &args, &text_pool)
+            uniform_batch(&mut rng, &generators, &args, train_pool, cum_weights.as_deref())
         };
 
         let loss = if args.mode == "full" {
@@ -205,9 +272,14 @@ fn make_sample(
     rng: &mut StdRng,
     cell: usize,
     text: &str,
+    single_font: bool,
 ) -> SyntheticSample {
     let (_, band) = cell_coords(cell);
-    let mut sample = generators[band].generate(text);
+    let mut sample = if single_font {
+        generators[band].generate_with_font(text, 0)
+    } else {
+        generators[band].generate(text)
+    };
     let distortion = cell_distortion(cell_coords(cell).0);
     sample.image = apply_distortions_with_rng(&sample.image, &distortion, rng);
     sample
@@ -219,6 +291,19 @@ fn make_sample(
 fn random_text(rng: &mut StdRng, len: usize, pool: &[char]) -> String {
     (0..len)
         .map(|_| pool[rng.gen_range(0..pool.len())])
+        .collect()
+}
+
+/// Weighted variant: `cum` is a cumulative weight table over `pool`
+/// (built once per run from `--skew`).
+fn random_text_weighted(rng: &mut StdRng, len: usize, pool: &[char], cum: &[f64]) -> String {
+    let total = *cum.last().unwrap();
+    (0..len)
+        .map(|_| {
+            let x = rng.gen_range(0.0..total);
+            let idx = cum.partition_point(|&c| c < x).min(pool.len() - 1);
+            pool[idx]
+        })
         .collect()
 }
 
@@ -244,12 +329,16 @@ fn uniform_batch(
     generators: &[TextLineGenerator],
     args: &Args,
     text_pool: &[char],
+    cum_weights: Option<&[f64]>,
 ) -> Vec<SyntheticSample> {
     (0..args.batch_size)
         .map(|_| {
             let cell = draw_cell(args, rng);
-            let text = random_text(rng, args.max_text_len, text_pool);
-            make_sample(generators, rng, cell, &text)
+            let text = match cum_weights {
+                Some(cum) => random_text_weighted(rng, args.max_text_len, text_pool, cum),
+                None => random_text(rng, args.max_text_len, text_pool),
+            };
+            make_sample(generators, rng, cell, &text, args.single_font)
         })
         .collect()
 }
@@ -264,6 +353,7 @@ fn adaptive_batch(
     generators: &[TextLineGenerator],
     args: &Args,
     text_pool: &[char],
+    cum_weights: Option<&[f64]>,
 ) -> Vec<SyntheticSample> {
     let n_candidates = args.batch_size * args.candidates;
     let mut samples = Vec::with_capacity(n_candidates);
@@ -287,8 +377,11 @@ fn adaptive_batch(
                 cell = allowed[rng.gen_range(0..allowed.len())];
             }
         }
-        let text = random_text(rng, args.max_text_len, text_pool);
-        let sample = make_sample(generators, rng, cell, &text);
+        let text = match cum_weights {
+            Some(cum) => random_text_weighted(rng, args.max_text_len, text_pool, cum),
+            None => random_text(rng, args.max_text_len, text_pool),
+        };
+        let sample = make_sample(generators, rng, cell, &text, args.single_font);
         let pred = trainer.model.recognize_from_sample(&sample);
         let err = sample_error(&pred, &sample.ground_truth);
         cell_err_sum[cell] += err;
@@ -371,6 +464,10 @@ struct Args {
     cells: Option<Vec<usize>>,
     tiny: bool,
     script: String,
+    skew: f32,
+    big: bool,
+    single_font: bool,
+    top_chars: usize,
 }
 
 impl Args {
@@ -394,6 +491,10 @@ impl Args {
             cells: None,
             tiny: false,
             script: "latin".to_string(),
+            skew: 0.0,
+            big: false,
+            single_font: false,
+            top_chars: 0,
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -417,6 +518,10 @@ impl Args {
                 "--init-from" => a.init_from = Some(iter.next().unwrap()),
                 "--tiny" => a.tiny = true,
                 "--script" => a.script = iter.next().unwrap(),
+                "--skew" => a.skew = iter.next().unwrap().parse().unwrap(),
+                "--big" => a.big = true,
+                "--single-font" => a.single_font = true,
+                "--top-chars" => a.top_chars = iter.next().unwrap().parse().unwrap(),
                 "--cells" => {
                     a.cells = Some(
                         iter.next()
@@ -433,8 +538,8 @@ impl Args {
                 other => panic!("unknown flag: {other}"),
             }
         }
-        if !matches!(a.script.as_str(), "latin" | "cjk") {
-            panic!("--script must be latin|cjk, got {}", a.script);
+        if !matches!(a.script.as_str(), "latin" | "cjk" | "cjk-lite") {
+            panic!("--script must be latin|cjk|cjk-lite, got {}", a.script);
         }
         a
     }
@@ -472,8 +577,14 @@ Options:
   --cells <LIST>          comma-separated cell indices to train on
                           (e.g. '0,1,2' = clean distortion only);
                           probe still covers all cells         [default: all]
-  --script <NAME>         latin|cjk — cjk uses Vocabulary::cjk(),
-                          CJK-capable fonts, and vocab-wide text
-                          sampling (implies a tiny-width CJK model
-                          unless --init-from is given)        [default: latin]
+  --script <NAME>         latin|cjk|cjk-lite — cjk uses Vocabulary::cjk(),
+                          cjk-lite uses a ~100-hanzi capacity probe;
+                          both use CJK-capable fonts, CJK size bands,
+                          and vocab-wide text sampling (implies a
+                          tiny-width CJK model unless --init-from)
+  --skew <F>              Zipf exponent for training-text char sampling
+                          (0 = uniform; >0 concentrates on frequent chars
+                          — pool order is frequency order for CJK)
+                                                        [default: 0]
+                                                        [default: latin]
 ";

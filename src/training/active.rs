@@ -57,6 +57,25 @@ pub fn cell_size_band(band: usize) -> (f32, u32) {
     SIZE_BANDS[band.min(SIZE_BANDS.len() - 1)]
 }
 
+/// CJK size bands `(font_size_px, image_height_px)`. The trainer
+/// normalizes every input to `input_height` (32px), so the effective
+/// glyph size is `font_size * 32 / image_height` — and every Latin band
+/// collapses to ~16px effective. Sparse-stroke Latin survives that;
+/// dense hanzi (~10-15 strokes/glyph) do not (measured: the first CJK
+/// curriculum stalled at ~98-99% probe CER across len-3/8). Holding
+/// `image_height` fixed and raising `font_size` yields ~20/24/28px
+/// effective glyphs while keeping width diversity across bands.
+pub const SIZE_BANDS_CJK: [(f32, u32); 3] = [(40.0, 64), (48.0, 64), (56.0, 64)];
+
+/// `(font_size_px, image_height_px)` for a size band, script-aware.
+pub fn cell_size_band_for(cjk: bool, band: usize) -> (f32, u32) {
+    if cjk {
+        SIZE_BANDS_CJK[band.min(SIZE_BANDS_CJK.len() - 1)]
+    } else {
+        cell_size_band(band)
+    }
+}
+
 /// Error-weighted cell proposer. `cell_error` is a per-cell EMA of observed
 /// per-sample error rates (0.0 = perfect, 1.0 = all wrong); `propose`
 /// mixes uniform draws with draws proportional to that EMA.

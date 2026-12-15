@@ -29,7 +29,7 @@
 use ocr::recognition::crnn::CrnnConfig;
 use ocr::recognition::model_format;
 use ocr::synthetic::{SyntheticSample, TextLineGenerator};
-use ocr::training::active::{self, cell_size_band};
+use ocr::training::active::{self, cell_size_band_for};
 use ocr::training::crnn_trainer::{levenshtein_distance, CrnnTrainer, FullAdamState};
 use ocr::utils::Result;
 use rand::rngs::StdRng;
@@ -52,7 +52,7 @@ fn run() -> Result<()> {
         args.images, args.rounds, args.batch_size, args.real_frac, args.learning_rate, args.seed, args.labels, args.placement,
     );
 
-    let cjk = args.script == "cjk";
+    let cjk = args.script.starts_with("cjk");
     // ---- Harvest pseudo-labeled line crops -------------------------------
     // CJK mode uses the union template library (Han + Kana + Hangul +
     // ASCII, ~97k templates) as the teacher; latin keeps the ASCII lib.
@@ -65,12 +65,13 @@ fn run() -> Result<()> {
             .map_err(|e| ocr::utils::OcrError::ModelLoad(e))?
     };
     // Labels must be representable in the student vocab or CTC targets
-    // collapse to blank. CJK mode admits any char in Vocabulary::cjk()
-    // (ASCII + Han + Kana + CJK punctuation); latin keeps ' '..='~'.
-    let label_vocab = if cjk {
-        Some(ocr::recognition::crnn::Vocabulary::cjk())
-    } else {
-        None
+    // collapse to blank. CJK modes admit chars in the script vocab
+    // (cjk: ASCII+Han+kana+punct; cjk-lite: ~100 hanzi+punct); latin
+    // keeps ' '..='~'.
+    let label_vocab = match args.script.as_str() {
+        "cjk" => Some(ocr::recognition::crnn::Vocabulary::cjk()),
+        "cjk-lite" => Some(ocr::recognition::crnn::Vocabulary::cjk_hanzi(100)),
+        _ => None,
     };
     let files = collect_images(&args.images)?;
     println!("scanning {} image file(s) for text lines...", files.len());
@@ -186,9 +187,13 @@ fn run() -> Result<()> {
             ocr::recognition::loader::load_from_path(Path::new(path))?
         }
         None if cjk => {
-            let vocab = ocr::recognition::crnn::Vocabulary::cjk();
+            let vocab = match args.script.as_str() {
+                "cjk-lite" => ocr::recognition::crnn::Vocabulary::cjk_hanzi(100),
+                _ => ocr::recognition::crnn::Vocabulary::cjk(),
+            };
             let mut cfg = CrnnConfig::tiny();
             cfg.hidden_size = 64;
+            cfg.input_height = 64; // dense hanzi need 2x the Latin frame height
             cfg.num_classes = vocab.size();
             ocr::recognition::crnn::CrnnModel::new_with_vocab(cfg, vocab)
         }
@@ -205,7 +210,7 @@ fn run() -> Result<()> {
 
     let generators: Vec<TextLineGenerator> = (0..active::SIZE_BANDS.len())
         .map(|b| {
-            let (font_size, image_height) = cell_size_band(b);
+            let (font_size, image_height) = cell_size_band_for(cjk, b);
             if cjk {
                 TextLineGenerator::with_cjk_size(font_size, image_height)
             } else {
@@ -530,8 +535,8 @@ impl Args {
         if a.images.is_empty() {
             panic!("--images is required (file or directory, comma-separated)");
         }
-        if !matches!(a.script.as_str(), "latin" | "cjk") {
-            panic!("--script must be latin|cjk, got {}", a.script);
+        if !matches!(a.script.as_str(), "latin" | "cjk" | "cjk-lite") {
+            panic!("--script must be latin|cjk|cjk-lite, got {}", a.script);
         }
         a
     }
