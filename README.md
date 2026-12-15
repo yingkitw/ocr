@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/ocr/badge.svg)](https://docs.rs/ocr)
 [![License: Apache-2.0](https://img.shields.io/crates/l/ocr)](LICENSE)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-2024-edition-orange.svg)](https://doc.rust-lang.org/edition-guide/)
-[![Tests](https://img.shields.io/badge/tests-613_passing-brightgreen.svg)](#roadmap)
+[![Tests](https://img.shields.io/badge/tests-615_passing-brightgreen.svg)](#roadmap)
 [![Build](https://img.shields.io/badge/build-zero_warnings-brightgreen.svg)](#)
 
 > **Pure-Rust OCR engine and command-line tool for extracting printed text from images.** No C/C++ dependencies, no Python, no GPU required. Supports 30 languages, multi-page TIFF, and output to text, JSON, Markdown, hOCR, TSV, CSV, ALTO XML, PAGE XML, and searchable PDF. Apache-2.0 licensed.
@@ -353,7 +353,7 @@ src/
 - [x] Layout analysis with CCL, column detection, reading order
 - [x] Dictionary-based post-correction
 - [x] CLI with `extract`, `batch`, `layout`, `list-languages`
-- [x] 613 tests passing
+- [x] 615 tests passing
 
 ### Phase 1 — Synthetic Training Infrastructure (DONE)
 - [x] Synthetic text-image generator with TTF font rendering and bitmap fallback
@@ -439,11 +439,11 @@ cargo run --release --example rsi_train -- --arm adaptive --rounds 100 --mode fu
 cargo run --release --example rsi_train -- --arm uniform  --rounds 100 --mode full
 ```
 
-Training requires multi-hour `--release` runs. Synthetic data is generated automatically; `rsi_train` adds an adaptive sampling arm that spends the same budget on the cells where the current model errs most.
+Training requires multi-hour `--release` runs. Synthetic data is generated automatically; `rsi_train` adds an adaptive sampling arm that spends the same budget on the cells where the current model errs most. CJK training is supported via `--script cjk` (388-class vocab: ASCII + kana + ~160 hanzi) or `--script cjk-lite` (113-class hanzi+punct vocab); new curriculum flags include `--top-chars N` (restrict to the N most frequent characters), `--single-font`, `--skew`, and `--big`. **Verification caveat:** scalar probe CER cannot distinguish a collapsed model from a learning one — every pre-curriculum checkpoint was found to emit constant output. Always decode-check a checkpoint (`cargo run --release --example probe_crnn_cjk -- --model runs/X.bin`) before trusting its metrics; the verified-learning checkpoints live in `runs/ascii_char_*.bin` and `runs/cjkchar_*.bin`.
 
 ### Is it production-ready?
 
-The engine is feature-complete for printed text on clean scans with 613 passing tests. Two recognition engines: the CRNN (ML default) and the WebOCR template engine (no ML, system fonts; Latin + CJK union). The CRNN training pipeline (full BPTT + CTC loss) is implemented, and the bundled model is loaded at runtime. Accuracy will improve as trained checkpoints replace the current model.
+The engine is feature-complete for printed text on clean scans with 615 passing tests. Two recognition engines: the CRNN (ML default) and the WebOCR template engine (no ML, system fonts; Latin + CJK union). The CRNN training pipeline (full BPTT + CTC loss) is implemented, and the bundled model is loaded at runtime. Accuracy will improve as trained checkpoints replace the current model.
 
 ### What is the license?
 

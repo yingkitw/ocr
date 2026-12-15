@@ -146,10 +146,13 @@ fn run() -> Result<()> {
 
     // Text pool: ASCII printable for latin; the model vocab for CJK so
     // every sampled char has a label index (includes ASCII for mixed text).
+    // The latin pool is frequency-ordered (English letter frequency, then
+    // digits, then punctuation) so --top-chars and --skew implement a
+    // class-count curriculum for ASCII too.
     let text_pool: Vec<char> = if cjk {
         trainer.model.vocab.chars.clone()
     } else {
-        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,!?;-:()\"'"
+        b"etaoinshrdlcumwfgypbvkjxqzETAOINSHRDLUCMWFGYPBVKJXQZ0123456789 .,!?;-:()\"'"
             .iter()
             .map(|&b| b as char)
             .collect()

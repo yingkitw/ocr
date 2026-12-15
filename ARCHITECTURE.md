@@ -144,11 +144,12 @@ Supporting modules:
 - `confidence.rs` — `ConfidenceCalibrator` (temperature-scaled CTC softmax → per-char/word scores)
 - `ctc_decoder.rs` — greedy + beam search with n-best output for dict/LM rescoring
 - `backward.rs` — full BPTT gradients through CNN + BiLSTM + FC (`ParamGrads`, consumed by `CrnnTrainer::train_batch_full`)
+- `crnn.rs` — `CrnnModel` + `Vocabulary`: `Vocabulary::{ascii,cjk,cjk_hanzi}` (ASCII 96, cjk-lite 113 hanzi+punct, full cjk 388 incl.\ kana/punct); `CrnnModel::new_with_vocab` injects a non-default vocabulary for CJK training
 - `font_attributes.rs` — `FontAttributeDetector`: bold (stroke thickness), italic (slant angle), monospace (width CV)
 
 **Current state:**
 1. **Two engines** selectable via `--engine {pattern,lstm,template}`. CRNN is the ML default; WebOCR template engine is the no-ML alternative (Latin + CJK union charsets).
-2. Training: pure-Rust CTC loss + full BPTT in `CrnnTrainer`; bundled weights are not yet fully trained (see `TODO.md`)
+2. Training: pure-Rust CTC loss + full BPTT in `CrnnTrainer`; bundled weights are not yet fully trained (see `TODO.md`). Post-hoc audit found every pre-curriculum checkpoint degenerate (constant output) — decode verification via `examples/probe_crnn_cjk.rs` is mandatory; the class-count char curricula (`runs/curriculum_{ascii,cjk}_chars*.sh`) produced the first decode-verified learning checkpoints (`runs/ascii_char_*.bin`, `runs/cjkchar_*.bin`)
 3. ONNX weight *import* is implemented behind the `onnx` feature (`OnnxLoader`); an ONNX *inference* backend remains in the backlog
 4. WebOCR template engine: 59 unit tests + 9 round-trip integration tests; CJK union charset and script auto-detection are implemented
 
@@ -164,7 +165,7 @@ Supporting modules:
 
 ### Synthetic Data (`src/synthetic/`)
 
-- `generator.rs` — `TextLineGenerator`: TTF font rendering + bitmap fallback, batch generation
+- `generator.rs` — `TextLineGenerator`: TTF font rendering + bitmap fallback, batch generation; `with_cjk_size` uses a CJK-only font pool (7 faces) and script-aware size bands (~20/24/28px effective glyph height vs ~16px for the Latin-calibrated bands)
 - `distortion.rs` — Rotation, blur, noise, contrast, shear
 - `bitmap_font.rs` — 5×7 bitmap glyph definitions for ASCII
 - `multi_script.rs` — `ScriptLineGenerator` + `ScriptCharPool`: generate text in CJK, Arabic, Cyrillic, Greek, Hebrew, Thai, Devanagari
@@ -173,7 +174,7 @@ Supporting modules:
 
 ### Training (`src/training/`)
 
-Only the CRNN trainer is wired today; the broader training stack
+The CRNN trainer is the wired path; the broader training stack
 (generic data loaders, augmentation pipeline, checkpoint manager,
 loss zoo) was speculative and has been removed until a second concrete
 consumer arrives.
@@ -181,8 +182,11 @@ consumer arrives.
 - `crnn_trainer.rs` — `CrnnTrainer`:
   - `train_batch_full` — full BPTT through CNN + 2× BiLSTM + FC with Adam (`FullAdamState`), the real training path (also used by `examples/train_pure_rust.rs`)
   - `train_batch_ctc` — FC-only CTC training (CNN/BiLSTM frozen), kept as a fast smoke path
-  - `save_checkpoint` / `load_checkpoint` persist the model in the `OCR1` format
+  - `save_checkpoint` / `load_checkpoint` persist the model in the `OCR1` format; keep-best selection includes the entry model so warm-started stages cannot ship regressions
 - `ctc.rs` — pure-Rust CTC loss: forward-backward algorithm + gradient (`ctc_loss_and_grad`)
+- `active.rs` — RSI-style active sampler: error-EMA-weighted proposal over a 9-cell distortion×font-size grid mixing uniform exploration with error-proportional exploitation, plus deterministic `hardest_first` admission (used by `examples/rsi_train.rs`)
+
+Experiment harnesses in `examples/` (not part of the CLI surface): `rsi_train.rs` (uniform vs adaptive curriculum arms; flags `--script latin|cjk|cjk-lite`, `--top-chars`, `--single-font`, `--skew`, `--big`, `--cells`, `--init-from`), `pseudo_train.rs` (template-teacher pseudo-labeling of real crops; `--script cjk-lite` supported), `overfit_probe.rs` (single-text memorization health check), `probe_crnn_cjk.rs` (decode-level checkpoint inspector — mandatory verification step; scalar probe CER cannot distinguish collapse from learning).
 
 ### ONNX Import (`src/onnx/`)
 
